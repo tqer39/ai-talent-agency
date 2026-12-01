@@ -9,6 +9,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import tempfile
 import threading
@@ -240,6 +241,18 @@ class SayTest(DiscordTestCase):
             self.assertIn("履歴", stderr)
         self.assertEqual(discord.posts(), [])
 
+    def test_lock_location_does_not_depend_on_environment(self):
+        locations = []
+        for _ in range(2):
+            directory = tempfile.TemporaryDirectory()
+            self.addCleanup(directory.cleanup)
+            environment = {name: directory.name for name in ("TMPDIR", "TEMP", "TMP", "HOME")}
+            with mock.patch.dict(os.environ, environment), mock.patch.object(tempfile, "tempdir", None):
+                locations.append(load_script("say").LOCK_DIR)
+            self.assertNotIn(Path(directory.name).resolve(), locations[-1].resolve().parents)
+
+        self.assertEqual(locations[0], locations[1])
+
     def test_concurrent_says_do_not_exceed_limit(self):
         history = [message(i, BOT_ID, "社長", "発言", minutes_ago=i) for i in range(1, 10)]
         discord = FakeDiscord(history, delay=0.05)
@@ -393,13 +406,28 @@ class RateLimitTest(DiscordTestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(self.sleeps, [])
 
-    def test_caps_too_long_reset_after(self):
-        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "1e300"}
+    def test_does_not_shorten_too_long_reset_after(self):
+        # 最後のリクエストなら、縮めた待ちを入れずにそのまま終わる。
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "900"}
         discord = FakeDiscord(queued=[response(200, [], headers)])
         code, _, _ = self.run_command(read, self.ARGV, discord)
 
         self.assertEqual(code, 0)
-        self.assertEqual(self.sleeps, [common.MAX_WAIT_SECONDS])
+        self.assertEqual(self.sleeps, [])
+
+    def test_does_not_send_next_request_before_too_long_reset_after(self):
+        # 1 ページ目が 100 通で残りが 0。リセットは 900 秒後なので、2 ページ目を送らない。
+        history = [message(i, "222", "プロデューサー", "発言", minutes_ago=1) for i in range(100)]
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "900"}
+        discord = FakeDiscord(queued=[response(200, {"id": BOT_ID}), response(200, history, headers)])
+        argv = ["--as", "president", "--channel", "会議室", "--text", "こんにちは"]
+        code, _, stderr = self.run_command(say, argv, discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("900 秒", stderr)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(discord.calls), 2)
+        self.assertEqual(discord.posts(), [])
 
     def test_reports_discord_error_without_token(self):
         discord = FakeDiscord(queued=[response(403, {"message": "Missing Access", "code": 50001})])
@@ -413,7 +441,7 @@ class TokenSafetyTest(DiscordTestCase):
     ARGV = ["--as", "producer", "--channel", "会議室"]
 
     def test_rejects_token_with_newline_or_space(self):
-        for bad in ("abc\ndef", "abc def", "abc\x1bdef", "あいう"):
+        for bad in ("abc\ndef", "abc def", "abc\x1bdef", "あいう", "abc\\def", "abc/def", "abc'def"):
             with self.subTest(token=bad):
                 self.keychain = subprocess.CompletedProcess([], 0, stdout=bad + "\n", stderr="")
                 discord = FakeDiscord()
@@ -424,6 +452,22 @@ class TokenSafetyTest(DiscordTestCase):
                 self.assertNotIn("abc", stderr)
                 self.assertNotIn("Traceback", stderr)
                 self.assertEqual(discord.calls, [])
+
+    def test_hides_token_that_exception_text_would_escape(self):
+        # バックスラッシュを含む値は、例外の文面で repr になると形が変わり、置き換えをすり抜ける。
+        bad = "abc\\def"
+        self.keychain = subprocess.CompletedProcess([], 0, stdout=bad + "\n", stderr="")
+        stderr = io.StringIO()
+        error = OSError(22, "fake transport failure", bad)
+        with (
+            mock.patch.object(common._OPENER, "open", side_effect=error) as opened,
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = read.main(self.ARGV)
+
+        self.assertNotEqual(code, 0)
+        opened.assert_not_called()
+        self.assertNotIn("abc", stderr.getvalue())
 
     def test_hides_token_in_discord_error_message(self):
         discord = FakeDiscord(queued=[response(401, {"message": f"bad token Bot {TOKEN}"})])

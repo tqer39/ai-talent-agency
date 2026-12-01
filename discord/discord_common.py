@@ -92,10 +92,11 @@ def get_token(member):
             f"キーチェーンに「{member}」のトークンがありません"
             f"（サービス名 {KEYCHAIN_SERVICE}）。入れ方は discord/README.md にあります。"
         )
-    # 改行や空白を含む値は HTTP ヘッダーにできず、例外の文面に値が出る。値は表示しない。
-    if not re.fullmatch(r"[\x21-\x7e]+", token):
+    # Discord のトークンで使われる文字だけを受け付ける。ほかの文字（改行、バックスラッシュなど）は
+    # 例外の文面で形が変わり、エラー文からの置き換えをすり抜ける。値は表示しない。
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", token):
         raise DiscordError(
-            f"キーチェーンの「{member}」のトークンに、改行、空白、ASCII 以外の文字があります。"
+            f"キーチェーンの「{member}」のトークンに、英数字と . _ - 以外の文字があります。"
             "入れ直してください。"
         )
     return token
@@ -158,6 +159,8 @@ def _retry_wait(data, headers):
 class Client:
     def __init__(self, token):
         self._token = token
+        # 残りが 0 で、リセットまでが長すぎて待たなかった秒数。次のリクエストを送らせない。
+        self._unwaited_reset = None
 
     def request(self, method, path, params=None, payload=None):
         try:
@@ -167,6 +170,11 @@ class Client:
             raise DiscordError(str(error).replace(self._token, "（トークン）")) from None
 
     def _request(self, method, path, params, payload):
+        if self._unwaited_reset is not None:
+            raise DiscordError(
+                f"rate limit の残りが 0 で、次に送れるまで {self._unwaited_reset:.0f} 秒あります。"
+                f"{MAX_WAIT_SECONDS:.0f} 秒を超えるので、待たず、次のリクエストも送らずにやめました。"
+            )
         url = API_BASE + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -196,8 +204,10 @@ class Client:
             # コマンドは 1 回ごとに別のプロセスなので、次の呼び出しのためにここで待つ。
             if response_headers.get("x-ratelimit-remaining") == "0":
                 wait = _seconds(response_headers.get("x-ratelimit-reset-after"))
-                if wait:
-                    time.sleep(min(wait, MAX_WAIT_SECONDS))
+                if wait and wait > MAX_WAIT_SECONDS:
+                    self._unwaited_reset = wait
+                elif wait:
+                    time.sleep(wait)
 
             if 300 <= status < 400:
                 raise DiscordError(

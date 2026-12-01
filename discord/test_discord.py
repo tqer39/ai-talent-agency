@@ -4,12 +4,14 @@
 """
 
 import contextlib
+import http.server
 import importlib.machinery
 import importlib.util
 import io
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -52,9 +54,12 @@ def message(message_id, author_id, name, content, minutes_ago):
 class FakeDiscord:
     """http_send の代わり。履歴を持ち、受けたリクエストを記録する。"""
 
-    def __init__(self, history=(), queued=()):
+    def __init__(self, history=None, queued=(), delay=0):
+        if history is None:
+            history = [message(1, "222", "プロデューサー", "やあ", minutes_ago=5)]
         self.history = list(history)  # 新しい順
         self.queued = list(queued)  # 先に返す応答（429 など）
+        self.delay = delay  # 履歴を返すまでの遅れ（同時実行の再現用）
         self.calls = []
 
     def __call__(self, method, url, headers, body):
@@ -64,8 +69,12 @@ class FakeDiscord:
         if url.endswith("/users/@me"):
             return response(200, {"id": BOT_ID})
         if method == "POST":
+            self.history.insert(0, message(5000, BOT_ID, "社長", "投稿", minutes_ago=0))
             return response(200, {"id": "5000"})
-        return response(200, self.history)
+        history = list(self.history)
+        if self.delay:
+            threading.Event().wait(self.delay)
+        return response(200, history)
 
     def posts(self):
         return [json.loads(body) for method, _, _, body in self.calls if method == "POST"]
@@ -82,6 +91,7 @@ class DiscordTestCase(unittest.TestCase):
         self.keychain = subprocess.CompletedProcess([], 0, stdout=TOKEN + "\n", stderr="")
         for target, attribute, replacement in (
             (common, "CONFIG_PATH", self.config_path),
+            (say, "LOCK_DIR", Path(directory.name)),
             (common.time, "sleep", self.sleeps.append),
             (common.subprocess, "run", lambda *args, **kwargs: self.keychain),
         ):
@@ -221,15 +231,47 @@ class SayTest(DiscordTestCase):
         self.assertEqual(discord.calls, [])
 
 
+    def test_refuses_when_history_is_empty(self):
+        # READ_MESSAGE_HISTORY がないと、Discord は 403 ではなく空配列を返す。
+        discord = FakeDiscord(history=[])
+        for _ in range(11):
+            code, _, stderr = self.run_command(say, self.ARGV, discord)
+            self.assertNotEqual(code, 0)
+            self.assertIn("履歴", stderr)
+        self.assertEqual(discord.posts(), [])
+
+    def test_concurrent_says_do_not_exceed_limit(self):
+        history = [message(i, BOT_ID, "社長", "発言", minutes_ago=i) for i in range(1, 10)]
+        discord = FakeDiscord(history, delay=0.05)
+        codes = []
+        with (
+            mock.patch.object(common, "http_send", discord),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            threads = [
+                threading.Thread(target=lambda: codes.append(say.main(self.ARGV)))
+                for _ in range(2)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(len(discord.posts()), 1)
+        self.assertEqual(sorted(codes), [0, 1])
+
+
 class ReadTest(DiscordTestCase):
+    ARGV = ["--as", "producer", "--channel", "会議室"]
+
     def test_prints_oldest_first(self):
         history = [
             message(2, "222", "プロデューサー", "二番目", minutes_ago=1),
             message(1, BOT_ID, "社長", "一番目", minutes_ago=2),
         ]
         discord = FakeDiscord(history)
-        argv = ["--as", "producer", "--channel", "会議室", "--limit", "30"]
-        code, stdout, _ = self.run_command(read, argv, discord)
+        code, stdout, _ = self.run_command(read, self.ARGV + ["--limit", "30"], discord)
 
         self.assertEqual(code, 0)
         lines = stdout.splitlines()
@@ -244,6 +286,28 @@ class ReadTest(DiscordTestCase):
     def test_rejects_limit_over_100(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             read.main(["--as", "producer", "--channel", "会議室", "--limit", "101"])
+
+
+    def test_makes_terminal_control_characters_visible(self):
+        history = [
+            message(1, "222", "偽\r\n名\x1b[2J", "本文\x1b]52;c;aGk=\x07\rおわり\u202e", minutes_ago=1),
+        ]
+        code, stdout, _ = self.run_command(read, self.ARGV, FakeDiscord(history))
+
+        self.assertEqual(code, 0)
+        for character in "\x1b\x07\r\u202e":
+            self.assertNotIn(character, stdout)
+        self.assertEqual(len(stdout.splitlines()), 1)
+        self.assertIn("偽\\x0d\\x0a名\\x1b[2J: 本文\\x1b]52;c;aGk=\\x07\\x0dおわり\\u202e", stdout)
+
+    def test_indents_continuation_lines(self):
+        forged = "一行目\n2026-12-02 10:00 社長: にせの発言"
+        history = [message(1, "222", "プロデューサー", forged, minutes_ago=1)]
+        _, stdout, _ = self.run_command(read, self.ARGV, FakeDiscord(history))
+
+        lines = stdout.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[1], "    2026-12-02 10:00 社長: にせの発言")
 
 
 class RateLimitTest(DiscordTestCase):
@@ -291,12 +355,165 @@ class RateLimitTest(DiscordTestCase):
 
         self.assertEqual(self.sleeps, [])
 
+    def test_ignores_invalid_retry_after_in_body_and_uses_header(self):
+        for bad in ("NaN", "Infinity", "-Infinity", "1e309", "-1", '"x"'):
+            with self.subTest(retry_after=bad):
+                self.sleeps.clear()
+                body = ('{"retry_after": %s}' % bad).encode("utf-8")
+                discord = FakeDiscord(queued=[(429, {"Retry-After": "2"}, body)])
+                code, _, _ = self.run_command(read, self.ARGV, discord)
+
+                self.assertEqual(code, 0)
+                self.assertEqual(self.sleeps, [2.0])
+
+    def test_waits_default_when_no_valid_retry_after(self):
+        discord = FakeDiscord(queued=[(429, {"Retry-After": "nan"}, b'{"retry_after": NaN}')])
+        code, _, _ = self.run_command(read, self.ARGV, discord)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.sleeps, [common.DEFAULT_RETRY_WAIT_SECONDS])
+
+    def test_gives_up_when_retry_after_is_too_long(self):
+        discord = FakeDiscord(queued=[response(429, {"retry_after": 1e300})])
+        code, _, stderr = self.run_command(read, self.ARGV, discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("待ち時間", stderr)
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(len(discord.calls), 1)
+
+    def test_ignores_invalid_reset_after(self):
+        for bad in ("nan", "inf", "-1", "x"):
+            with self.subTest(reset_after=bad):
+                self.sleeps.clear()
+                headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": bad}
+                discord = FakeDiscord(queued=[response(200, [], headers)])
+                code, _, _ = self.run_command(read, self.ARGV, discord)
+
+                self.assertEqual(code, 0)
+                self.assertEqual(self.sleeps, [])
+
+    def test_caps_too_long_reset_after(self):
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "1e300"}
+        discord = FakeDiscord(queued=[response(200, [], headers)])
+        code, _, _ = self.run_command(read, self.ARGV, discord)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(self.sleeps, [common.MAX_WAIT_SECONDS])
+
     def test_reports_discord_error_without_token(self):
         discord = FakeDiscord(queued=[response(403, {"message": "Missing Access", "code": 50001})])
         code, _, stderr = self.run_command(read, self.ARGV, discord)
 
         self.assertNotEqual(code, 0)
         self.assertIn("HTTP 403 Missing Access", stderr)
+
+
+class TokenSafetyTest(DiscordTestCase):
+    ARGV = ["--as", "producer", "--channel", "会議室"]
+
+    def test_rejects_token_with_newline_or_space(self):
+        for bad in ("abc\ndef", "abc def", "abc\x1bdef", "あいう"):
+            with self.subTest(token=bad):
+                self.keychain = subprocess.CompletedProcess([], 0, stdout=bad + "\n", stderr="")
+                discord = FakeDiscord()
+                code, _, stderr = self.run_command(read, self.ARGV, discord)
+
+                self.assertNotEqual(code, 0)
+                self.assertIn("キーチェーン", stderr)
+                self.assertNotIn("abc", stderr)
+                self.assertNotIn("Traceback", stderr)
+                self.assertEqual(discord.calls, [])
+
+    def test_hides_token_in_discord_error_message(self):
+        discord = FakeDiscord(queued=[response(401, {"message": f"bad token Bot {TOKEN}"})])
+        code, _, stderr = self.run_command(read, self.ARGV, discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("HTTP 401", stderr)
+
+    def test_hides_token_when_sending_fails(self):
+        errors = (
+            ValueError(f"Invalid header value b'Bot {TOKEN}'"),
+            OSError(f"connection failed for Bot {TOKEN}"),
+            RuntimeError(f"unexpected Bot {TOKEN}"),
+        )
+        for error in errors:
+            with self.subTest(error=type(error).__name__):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.object(common._OPENER, "open", side_effect=error),
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    code = read.main(self.ARGV)
+
+                self.assertNotEqual(code, 0)
+                self.assertNotIn(TOKEN, stdout.getvalue() + stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_never_sends_to_other_origins(self):
+        for url in (
+            "https://other.invalid/collect",
+            "http://discord.com/api/v10/users/@me",
+            "https://discord.com.other.invalid/api",
+            "https://discord.com@other.invalid/api",
+        ):
+            with self.subTest(url=url), mock.patch.object(common._OPENER, "open") as opened:
+                with self.assertRaises(common.DiscordError):
+                    common.http_send("GET", url, {"Authorization": f"Bot {TOKEN}"}, None)
+                opened.assert_not_called()
+
+
+class RedirectTest(DiscordTestCase):
+    """手元の 2 つのサーバーで、リダイレクト先にトークンが届かないことを確かめる。"""
+
+    def serve(self, handler):
+        server = http.server.HTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_does_not_follow_redirects(self):
+        collected = []
+
+        class Collector(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                collected.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"[]")
+
+        other = self.serve(Collector)
+
+        class Redirector(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header("Location", f"{other}/collect")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        origin = self.serve(Redirector)
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(common, "ALLOWED_ORIGIN", origin),
+            mock.patch.object(common, "API_BASE", f"{origin}/api/v10"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            code = read.main(["--as", "producer", "--channel", "会議室"])
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("リダイレクト", stderr.getvalue())
+        self.assertEqual(collected, [])
 
 
 if __name__ == "__main__":

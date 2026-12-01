@@ -1,19 +1,28 @@
 """say と read が共有する部品: 設定、トークンの取得、HTTP。"""
 
+import http.client
 import json
+import math
+import re
 import subprocess
+import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-API_BASE = "https://discord.com/api/v10"
+# トークンを送ってよいのは、この接続先だけ。
+ALLOWED_ORIGIN = "https://discord.com"
+API_BASE = ALLOWED_ORIGIN + "/api/v10"
 # Discord は「DiscordBot ($url, $versionNumber)」の形式を求める。形式が違うと遮断されうる。
 USER_AGENT = "DiscordBot (https://github.com/tqer39/ai-talent-agency, 0.1.0)"
 KEYCHAIN_SERVICE = "ai-talent-agency-discord"
 MAX_RETRIES = 5
+DEFAULT_RETRY_WAIT_SECONDS = 1.0
+MAX_WAIT_SECONDS = 600.0
 HTTP_TIMEOUT_SECONDS = 30
 MAX_PAGE_SIZE = 100
 
@@ -83,18 +92,37 @@ def get_token(member):
             f"キーチェーンに「{member}」のトークンがありません"
             f"（サービス名 {KEYCHAIN_SERVICE}）。入れ方は discord/README.md にあります。"
         )
+    # 改行や空白を含む値は HTTP ヘッダーにできず、例外の文面に値が出る。値は表示しない。
+    if not re.fullmatch(r"[\x21-\x7e]+", token):
+        raise DiscordError(
+            f"キーチェーンの「{member}」のトークンに、改行、空白、ASCII 以外の文字があります。"
+            "入れ直してください。"
+        )
     return token
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """リダイレクトを追わない。urllib は Authorization を転送先にも送ってしまう。"""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def http_send(method, url, headers, body):
     """1 回だけ送り、(ステータス, ヘッダー, 本文) を返す。テストではこの関数を差し替える。"""
+    parts = urllib.parse.urlsplit(url)
+    if f"{parts.scheme}://{parts.netloc}" != ALLOWED_ORIGIN:
+        raise DiscordError("Discord の API 以外の接続先には送りません。")
     request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+        with _OPENER.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             return response.status, dict(response.headers), response.read()
     except urllib.error.HTTPError as error:
         return error.code, dict(error.headers), error.read()
-    except OSError as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         # from None: 例外の連鎖から、トークンを持つリクエストをたどれないようにする。
         reason = getattr(error, "reason", error)
         raise DiscordError(f"Discord に接続できません: {reason}") from None
@@ -108,10 +136,14 @@ def _parse_json(raw):
 
 
 def _seconds(value):
-    try:
-        return max(float(value), 0.0)
-    except (TypeError, ValueError):
+    """有限で 0 以上の秒数だけを返す。それ以外（NaN、inf、負、数でない値）は None。"""
+    if isinstance(value, bool):
         return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
 
 
 def _retry_wait(data, headers):
@@ -120,7 +152,7 @@ def _retry_wait(data, headers):
         return from_body
     from_header = _seconds(headers.get("retry-after"))
     # どちらも読めないときに間を置かず再試行すると、無効リクエストを重ねてしまう。
-    return from_header if from_header is not None else 1.0
+    return from_header if from_header is not None else DEFAULT_RETRY_WAIT_SECONDS
 
 
 class Client:
@@ -128,6 +160,13 @@ class Client:
         self._token = token
 
     def request(self, method, path, params=None, payload=None):
+        try:
+            return self._request(method, path, params, payload)
+        except DiscordError as error:
+            # Discord の応答や接続エラーの文面にトークンが混ざっていても、表示しない。
+            raise DiscordError(str(error).replace(self._token, "（トークン）")) from None
+
+    def _request(self, method, path, params, payload):
         url = API_BASE + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -145,15 +184,26 @@ class Client:
             if status == 429:
                 if attempt == MAX_RETRIES:
                     break
-                time.sleep(_retry_wait(data, response_headers))
+                wait = _retry_wait(data, response_headers)
+                if wait > MAX_WAIT_SECONDS:
+                    raise DiscordError(
+                        f"rate limit（HTTP 429）の待ち時間が {MAX_WAIT_SECONDS:.0f} 秒を"
+                        "超えるので、待たずにやめました。"
+                    )
+                time.sleep(wait)
                 continue
 
             # コマンドは 1 回ごとに別のプロセスなので、次の呼び出しのためにここで待つ。
             if response_headers.get("x-ratelimit-remaining") == "0":
                 wait = _seconds(response_headers.get("x-ratelimit-reset-after"))
                 if wait:
-                    time.sleep(wait)
+                    time.sleep(min(wait, MAX_WAIT_SECONDS))
 
+            if 300 <= status < 400:
+                raise DiscordError(
+                    f"Discord がリダイレクトを返しました（HTTP {status}）。"
+                    "トークンを守るため、リダイレクトには従いません。"
+                )
             if status >= 400:
                 message = data.get("message", "") if isinstance(data, dict) else ""
                 raise DiscordError(f"Discord がエラーを返しました: HTTP {status} {message}".rstrip())
@@ -173,3 +223,35 @@ class Client:
 
 def sent_at(message):
     return datetime.fromisoformat(message["timestamp"])
+
+
+# 表示の向きを変える文字。発言者や本文の見た目を偽装できる。
+_BIDI_CONTROLS = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def visible(text, keep=""):
+    """端末を操作しうる制御文字を、\\x1b のような見える表記に変える。keep の文字は残す。"""
+
+    def convert(character):
+        if character in keep:
+            return character
+        if unicodedata.category(character) in ("Cc", "Zl", "Zp") or character in _BIDI_CONTROLS:
+            code = ord(character)
+            return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+        return character
+
+    return "".join(convert(character) for character in text)
+
+
+def run_cli(run, args):
+    """コマンドの本体を実行し、終了コードを返す。どの失敗でも traceback を出さない。"""
+    try:
+        run(args)
+    except DiscordError as error:
+        print(f"エラー: {visible(str(error))}", file=sys.stderr)
+        return 1
+    except Exception as error:
+        # 例外の文面にはトークンが入りうるので、型の名前だけを表示する。
+        print(f"エラー: 想定外の失敗です（{type(error).__name__}）。", file=sys.stderr)
+        return 1
+    return 0

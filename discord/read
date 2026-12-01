@@ -22,9 +22,10 @@ def limit_value(value):
 def format_message(message):
     time = common.sent_at(message).astimezone().strftime("%Y-%m-%d %H:%M")
     author = message.get("author", {})
-    name = author.get("global_name") or author.get("username") or "（不明）"
-    content = message.get("content") or "（本文なし）"
-    return f"{time} {name}: {content}"
+    name = common.visible(str(author.get("global_name") or author.get("username") or "（不明）"))
+    # 本文の 2 行目以降は字下げし、「時刻 発言者:」で始まる行を本文で偽装できないようにする。
+    content = common.visible(str(message.get("content") or "（本文なし）"), keep="\n\t")
+    return f"{time} {name}: {content.replace(chr(10), chr(10) + '    ')}"
 
 
 def run(args):
@@ -47,12 +48,7 @@ def main(argv=None):
         help=f"表示する発言の数（1〜{common.MAX_PAGE_SIZE}、既定 {DEFAULT_LIMIT}）",
     )
     args = parser.parse_args(argv)
-    try:
-        run(args)
-    except common.DiscordError as error:
-        print(f"エラー: {error}", file=sys.stderr)
-        return 1
-    return 0
+    return common.run_cli(run, args)
 
 
 if __name__ == "__main__":

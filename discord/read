@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""チャンネルの直近の会話を、古い順に「時刻 発言者: 本文」で表示する。"""
+
+import argparse
+import sys
+
+import discord_common as common
+
+DEFAULT_LIMIT = 30
+
+
+def limit_value(value):
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = 0
+    if not 1 <= limit <= common.MAX_PAGE_SIZE:
+        raise argparse.ArgumentTypeError(f"1 から {common.MAX_PAGE_SIZE} の整数にしてください")
+    return limit
+
+
+def format_message(message):
+    time = common.sent_at(message).astimezone().strftime("%Y-%m-%d %H:%M")
+    author = message.get("author", {})
+    name = common.visible(str(author.get("global_name") or author.get("username") or "（不明）"))
+    # 本文の 2 行目以降は字下げし、「時刻 発言者:」で始まる行を本文で偽装できないようにする。
+    content = common.visible(str(message.get("content") or "（本文なし）"), keep="\n\t")
+    return f"{time} {name}: {content.replace(chr(10), chr(10) + '    ')}"
+
+
+def run(args):
+    common.check_member(args.member)
+    config = common.load_config()
+    channel = common.channel_id(config, args.channel)
+    client = common.Client(common.get_token(args.member))
+    for message in reversed(client.channel_messages(channel, args.limit)):
+        print(format_message(message))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--as", dest="member", required=True, help="members/ のファイル名（例: producer）")
+    parser.add_argument("--channel", required=True, help="設定ファイルにあるチャンネル名（例: 会議室）")
+    parser.add_argument(
+        "--limit",
+        type=limit_value,
+        default=DEFAULT_LIMIT,
+        help=f"表示する発言の数（1〜{common.MAX_PAGE_SIZE}、既定 {DEFAULT_LIMIT}）",
+    )
+    args = parser.parse_args(argv)
+    return common.run_cli(run, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

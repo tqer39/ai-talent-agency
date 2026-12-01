@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""指定したメンバーのボットとして、チャンネルに 1 通投稿する。"""
+
+import argparse
+import contextlib
+import fcntl
+import os
+import pwd
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import discord_common as common
+
+MAX_CONTENT_LENGTH = 2000
+DEFAULT_SAY_LIMIT = 10
+SAY_LIMIT_WINDOW = timedelta(minutes=30)
+# parse に入れた種類だけがメンションとして働く。everyone（@everyone と @here）と roles を外す。
+ALLOWED_MENTIONS = {"parse": ["users"]}
+# 同じ OS ユーザーのどの起動からも同じ場所になるよう、TMPDIR や HOME などの環境変数を使わない。
+LOCK_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Caches" / "ai-talent-agency-discord"
+
+
+def read_text(args):
+    if args.text is not None:
+        text = args.text
+    else:
+        try:
+            text = Path(args.text_file).read_text(encoding="utf-8")
+        except OSError as error:
+            raise common.DiscordError(f"本文のファイルを読めません: {error}") from None
+        text = text.rstrip("\n")
+    if not text.strip():
+        raise common.DiscordError("本文が空です。")
+    if len(text) > MAX_CONTENT_LENGTH:
+        raise common.DiscordError(
+            f"本文が {len(text)} 文字あります。上限は {MAX_CONTENT_LENGTH} 文字です。"
+            "切らずに中止しました。短くするか、分けて投稿してください。"
+        )
+    return text
+
+
+def say_limit(config):
+    limit = config.get("say_limit", DEFAULT_SAY_LIMIT)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise common.DiscordError("設定ファイルの say_limit は 1 以上の整数にしてください。")
+    return limit
+
+
+@contextlib.contextmanager
+def member_lock(member):
+    """同じメンバーの say を 1 つずつ通す。履歴を数えてから投稿するまでに割り込ませない。
+
+    ファイルは排他のためだけに使い、発言の記録は書かない。
+    """
+    path = LOCK_DIR / f"{member}.lock"
+    try:
+        LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        raise common.DiscordError(f"排他用のファイル {path} を開けません: {error.strerror}") from None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def count_recent_posts(client, channel, user_id, since):
+    """since 以降にこのボットがチャンネルへ投稿した数を、履歴から数える。"""
+    count = 0
+    before = None
+    while True:
+        messages = client.channel_messages(channel, common.MAX_PAGE_SIZE, before)
+        if not isinstance(messages, list):
+            raise common.DiscordError("履歴を読めませんでした。投稿しませんでした。")
+        # 履歴を読む権限がないと、Discord はエラーではなく空の一覧を返す。
+        # 空のチャンネルと区別できないので、数えられないものとして投稿をやめる。
+        if before is None and not messages:
+            raise common.DiscordError(
+                "チャンネルの履歴が 1 通も返らず、発言数の上限を確かめられません。投稿しませんでした。"
+                "ボットに「メッセージ履歴を読む」権限があるかを確かめてください。"
+                "まだ誰も発言していないチャンネルでは、先にオーナーが 1 通書いてください。"
+            )
+        for message in messages:
+            if common.sent_at(message) < since:
+                return count
+            if message.get("author", {}).get("id") == user_id:
+                count += 1
+        if len(messages) < common.MAX_PAGE_SIZE:
+            return count
+        before = messages[-1]["id"]
+
+
+def run(args):
+    common.check_member(args.member)
+    text = read_text(args)
+    config = common.load_config()
+    channel = common.channel_id(config, args.channel)
+    limit = say_limit(config)
+    client = common.Client(common.get_token(args.member))
+
+    with member_lock(args.member):
+        user_id = client.request("GET", "/users/@me")["id"]
+        since = datetime.now(timezone.utc) - SAY_LIMIT_WINDOW
+        count = count_recent_posts(client, channel, user_id, since)
+        if count >= limit:
+            minutes = int(SAY_LIMIT_WINDOW.total_seconds() // 60)
+            raise common.DiscordError(
+                f"発言数の上限です。「{args.member}」は「{args.channel}」で"
+                f"直近 {minutes} 分に {count} 通発言しています（上限 {limit} 通）。投稿しませんでした。"
+            )
+
+        message = client.request(
+            "POST",
+            f"/channels/{channel}/messages",
+            payload={"content": text, "allowed_mentions": ALLOWED_MENTIONS},
+        )
+    print(f"投稿しました: {args.channel}（メッセージ ID {common.visible(str(message['id']))}）")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--as", dest="member", required=True, help="members/ のファイル名（例: president）")
+    parser.add_argument("--channel", required=True, help="設定ファイルにあるチャンネル名（例: 会議室）")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--text", help="本文")
+    source.add_argument("--text-file", help="本文を書いたファイル")
+    args = parser.parse_args(argv)
+    return common.run_cli(run, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

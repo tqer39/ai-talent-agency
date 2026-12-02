@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""members/ にいる全員ぶんの仮のアイコンを作り、台帳に書く。
+
+型番と色だけの図形で、生成 AI は使わない。何度作っても同じファイルになる。
+"""
+
+import argparse
+import sys
+from datetime import datetime, timedelta, timezone
+
+import avatar_common as common
+
+# 台帳の日付は日本時間。日本に夏時間はないので、固定の +9 時間で足りる。
+JST = timezone(timedelta(hours=9), "JST")
+COMMAND = "avatar/make"
+
+
+def run():
+    names = common.members()
+    if not names:
+        raise common.AvatarError("members/ にメンバーがいません。")
+    common.check_distinct(names)
+    ledger = common.load_ledger()
+    today = datetime.now(JST).date().isoformat()
+    common.PROVISIONAL_DIR.mkdir(exist_ok=True)
+
+    for member in names:
+        entry = ledger["members"].get(member)
+        if isinstance(entry, dict) and entry.get("kind") == common.KIND_PRODUCTION:
+            print(f"{member}: 本番のアイコンがあるので、作りません")
+            continue
+        data = common.provisional_png(member)
+        path = common.PROVISIONAL_DIR / f"{member}.png"
+        relative = path.relative_to(common.REPO_DIR).as_posix()
+        digest = common.sha256(data)
+        on_disk = path.read_bytes() if path.exists() else None
+        if on_disk != data:
+            path.write_bytes(data)
+        if isinstance(entry, dict) and entry.get("file") == relative and entry.get("sha256") == digest:
+            # 同じ絵なら、作った日と Discord に設定した記録を残す。
+            state = "変わりません" if on_disk == data else "ファイルを作り直しました（台帳は同じ）"
+        else:
+            # 絵が変わったら、前の絵を Discord に設定した記録は引き継がない。
+            ledger["members"][member] = {
+                "kind": common.KIND_PROVISIONAL,
+                "file": relative,
+                "sha256": digest,
+                "created_on": today,
+                "command": COMMAND,
+            }
+            state = "作りました"
+        print(f"{member}: {relative} 印 {common.mark(member)} 色相 {common.hue(member)} 度 {state}")
+
+    common.save_ledger(ledger)
+
+
+def main(argv=None):
+    argparse.ArgumentParser(description=__doc__).parse_args(argv)
+    try:
+        run()
+    except common.AvatarError as error:
+        print(f"エラー: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

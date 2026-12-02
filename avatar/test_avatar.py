@@ -11,6 +11,7 @@ import io
 import json
 import struct
 import tempfile
+import threading
 import time
 import unittest
 import zlib
@@ -334,6 +335,45 @@ class SetTest(unittest.TestCase):
         code, _, _ = run(set_avatar, ["--as", "president"])
         self.assertEqual(code, 0)
         self.assertEqual(len(fake.patches()), 2)
+
+    def test_parallel_sets_of_different_members_both_stay_in_ledger(self):
+        """2 人ぶんを並行して設定しても、後の保存が先の記録を消さない。"""
+        fake = self.fake()
+        # 2 つの起動が、どちらも設定を始める前の同じ台帳を見ている状態を作る。
+        ready = threading.Barrier(2, timeout=10)
+
+        def token(member):
+            ready.wait()
+            return TOKEN
+
+        codes = {}
+
+        def work(member):
+            codes[member] = set_avatar.main(["--as", member])
+
+        threads = [threading.Thread(target=work, args=(member,)) for member in ("president", "producer")]
+        with mock.patch.object(discord, "get_token", side_effect=token):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+        self.assertEqual(codes, {"president": 0, "producer": 0})
+        self.assertEqual(len(fake.patches()), 2)
+        ledger = self.workspace.ledger()["members"]
+        for member in ("president", "producer"):
+            self.assertIn("discord_avatar", ledger[member], member)
+            self.assertIn("set_at", ledger[member], member)
+
+    def test_clock_going_back_does_not_pass_the_interval(self):
+        """最後の試みが今より先の時刻になっていたら、間隔を確かめられないので設定しない。"""
+        fake = self.fake()
+        self.workspace.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self.workspace.state_path.write_text(json.dumps({"president": time.time() + 1}), encoding="utf-8")
+        code, _, err = run(set_avatar, ["--as", "president"])
+        self.assertEqual(code, 1)
+        self.assertIn("続けて変えません", err)
+        self.assertEqual(fake.patches(), [])
 
     def test_broken_state_file_refuses(self):
         fake = self.fake()

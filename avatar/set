@@ -29,7 +29,7 @@ LOCK_PATH = discord.CACHE_DIR / "avatar.lock"
 
 @contextlib.contextmanager
 def lock():
-    """set を 1 つずつ通す。間隔を確かめてから設定するまでに割り込ませない。"""
+    """set を 1 つずつ通す。台帳を読んでから保存するまでと、間隔を確かめてから設定するまでに割り込ませない。"""
     try:
         discord.CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
         descriptor = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -97,20 +97,29 @@ def check(member, entry, current):
     return 0
 
 
-def run(args):
-    discord.check_member(args.member)
+def load(member):
+    """台帳と、そのメンバーの 1 件と、画像を読む。"""
     try:
         ledger = common.load_ledger()
-        entry = common.ledger_entry(ledger, args.member)
-        image = common.read_image(entry, args.member)
+        entry = common.ledger_entry(ledger, member)
+        image = common.read_image(entry, member)
     except common.AvatarError as error:
         raise discord.DiscordError(str(error)) from None
+    return ledger, entry, image
+
+
+def run(args):
+    discord.check_member(args.member)
     client = discord.Client(discord.get_token(args.member))
 
     if args.check:
+        _, entry, _ = load(args.member)
         return check(args.member, entry, current_avatar(client))
 
     with lock():
+        # 台帳は排他の中で読む。外で読むと、並行して動いた別のメンバーの set が書いた記録を、
+        # 古い台帳の保存で消してしまう。
+        ledger, entry, image = load(args.member)
         current = current_avatar(client)
         if current is not None and current == entry.get("discord_avatar"):
             print(f"{args.member}: すでに台帳どおりに設定されています。変えませんでした。")
@@ -119,7 +128,8 @@ def run(args):
         state = load_state()
         now = time.time()
         elapsed = now - state.get(args.member, 0)
-        if 0 <= elapsed < MIN_INTERVAL_SECONDS:
+        # 時計が戻って最後の試みが今より先になっているときも、間隔を確かめられないので変えない。
+        if elapsed < MIN_INTERVAL_SECONDS:
             minutes = int((MIN_INTERVAL_SECONDS - elapsed) // 60) + 1
             raise discord.DiscordError(
                 f"「{args.member}」のアイコンは、直近 {MIN_INTERVAL_SECONDS // 60} 分のうちに変更を試みています。"

@@ -205,6 +205,19 @@ class WakeRuleTest(ListenTestCase):
 
         self.assertEqual(self.woken(), [BOTS["talent-01"], BOTS["producer"]])
 
+    def test_owner_naming_someone_who_cannot_be_woken_wakes_nobody(self):
+        self.listen_config["orca_bots"].pop("talent-01")
+        self.save_config()
+        self.start()
+        # 設定にないメンバー宛て、ほかの人宛て。名指しされていない president は起こさない。
+        self.discord.add(post(20, OWNER_ID, mentions=["103"]), post(21, OWNER_ID, reply_to=STRANGER_ID))
+        # オーナーが自分の発言に返信しただけなら、名指しのない発言として president が受ける。
+        self.discord.add(post(22, OWNER_ID, reply_to=OWNER_ID))
+        _, stdout, _ = self.listen_once()
+
+        self.assertEqual(self.woken(), [BOTS["president"]])
+        self.assertEqual(stdout.count("オーナー → 誰も起こしません"), 2)
+
     def test_members_talking_without_naming_wake_nobody(self):
         self.start()
         self.discord.add(post(20, MEMBER_IDS["producer"]), post(21, MEMBER_IDS["talent-01"]))
@@ -415,6 +428,40 @@ class StateTest(ListenTestCase):
         self.listen_once()
         self.assertEqual(self.woken(), [BOTS["president"]])
 
+    def test_position_is_restored_when_saving_fails(self):
+        self.start()
+        self.discord.add(post(20, OWNER_ID))
+        failure = common.DiscordError("読んだ位置を保存できません")
+        with mock.patch.object(listen, "save_state", side_effect=failure):
+            code, _, stderr = self.listen_once()
+        self.assertNotEqual(code, 0)
+        self.assertIn("会議室 エラー", stderr)
+        self.assertEqual(self.sent, [])
+
+        # 保存できなかった発言を飛ばさず、次の回に処理する。
+        self.listen_once()
+        self.assertEqual(self.woken(), [BOTS["president"]])
+
+    def test_resident_listener_retries_message_after_save_failure(self):
+        self.start()
+        self.discord.add(post(20, OWNER_ID))
+        state = listen.load_state()
+        listener = listen.Listener(
+            common.Client(token_of("president")), CHANNELS, listen.load_settings(common.load_config()),
+            MEMBER_IDS, state,
+        )
+        with (
+            mock.patch.object(common, "http_send", self.discord),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with mock.patch.object(listen, "save_state", side_effect=common.DiscordError("保存できません")):
+                self.assertFalse(listener.poll())
+            self.assertEqual(state["positions"]["999"], "10")
+            self.assertTrue(listener.poll())
+
+        self.assertEqual(self.woken(), [BOTS["president"]])
+
     def test_second_listener_refuses_to_start(self):
         with listen.single_instance():
             code, _, stderr = self.listen_once()
@@ -434,6 +481,19 @@ class GuardTest(ListenTestCase):
         # president は 10 回まで。上限は 1 人ごとなので、producer は起きる。
         self.assertEqual(self.woken(), [BOTS["president"]] * 10 + [BOTS["producer"]])
         self.assertIn("会議室 オーナー → president は起こしません（30 分に 10 回の上限）", stdout)
+
+    def test_dry_run_applies_the_limit_like_a_real_run(self):
+        self.listen_config["wake_limit"] = 2
+        self.save_config()
+        self.start()
+        self.discord.add(post(20, OWNER_ID), post(21, OWNER_ID), post(22, OWNER_ID))
+        _, stdout, _ = self.listen_once("--dry-run")
+
+        self.assertEqual(stdout.count("president を起こすはずでした"), 2)
+        self.assertEqual(stdout.count("president は起こしません"), 1)
+        self.assertEqual(self.sent, [])
+        state = json.loads((self.state_dir / listen.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(state["wakes"], {})
 
     def test_limit_window_passes(self):
         self.start()

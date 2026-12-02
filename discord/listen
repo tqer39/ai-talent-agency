@@ -231,8 +231,7 @@ class Listener:
         if channel not in positions:
             # 初めて見るチャンネルでは、過去の発言で起こさない。いまの最後の発言を読んだ位置にする。
             latest = self.fetch(channel, 1)
-            positions[channel] = max(latest, key=int) if latest else "0"
-            self.save()
+            self.advance(channel, max(latest, key=int) if latest else "0")
             return
         while True:
             start = positions[channel]
@@ -241,12 +240,28 @@ class Listener:
                 if int(message_id) <= int(positions[channel]):
                     continue
                 # 起こす前に位置を進めて保存する。途中で止まっても、同じ発言で二度起こさない。
-                positions[channel] = message_id
-                self.save()
+                self.advance(channel, message_id)
                 self.handle(name, page[message_id])
             # 100 通ちょうど返ったら、続きがあるかもしれない。位置が進まなければ、そこでやめる。
             if len(page) < common.MAX_PAGE_SIZE or positions[channel] == start:
                 return
+
+    def advance(self, channel, message_id):
+        """読んだ位置を進めて保存する。保存できなければ、位置を戻して失敗を伝える。
+
+        戻さないと、次の回にその発言を処理しないまま飛ばしてしまう。
+        """
+        positions = self.state["positions"]
+        previous = positions.get(channel)
+        positions[channel] = message_id
+        try:
+            self.save()
+        except common.DiscordError:
+            if previous is None:
+                del positions[channel]
+            else:
+                positions[channel] = previous
+            raise
 
     def fetch(self, channel, limit, after=None):
         """発言を {メッセージ ID: 発言} で返す。"""
@@ -290,7 +305,9 @@ class Listener:
             # 自分自身の発言では起きない。名指しのない AI 同士の発言では、誰も起きない。
             return speaker, [(member, True) for member in named if member != speaker]
         if author_id == self.settings["owner"] and not author.get("bot"):
-            if named:
+            # 起こせない相手（設定にないメンバーなど）宛てでも、名指しのある発言として扱う。
+            # 名指しされていない president を起こさない。オーナー自身への返信は名指しに数えない。
+            if any(_is_id(user_id) and user_id != author_id for user_id in named_ids):
                 return OWNER, [(member, True) for member in named]
             return OWNER, [(OWNER_DEFAULT_MEMBER, False)]
         # 事務所にいるのはオーナーとメンバーだけ。それ以外（ほかのボット、webhook など）では起こさない。
@@ -304,11 +321,11 @@ class Listener:
         recent = [time for time in self.state["wakes"].get(member, []) if time > current - window * 60]
         if len(recent) >= limit:
             return f"{member} は起こしません（{window:g} 分に {limit} 回の上限）"
+        # 失敗した分も数える。CLI が壊れているときに、呼び続けないため。
+        # --dry-run でも数えて（保存はしない）、上限の効き方を本番と同じに見せる。
+        self.state["wakes"][member] = recent + [current]
         if self.dry_run:
             return f"{member} を起こすはずでした（--dry-run）"
-
-        # 失敗した分も数える。CLI が壊れているときに、呼び続けないため。
-        self.state["wakes"][member] = recent + [current]
         self.save()
         try:
             orca_send(

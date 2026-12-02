@@ -55,6 +55,7 @@ class FakeDiscord:
     def __init__(self):
         self.channels = {channel: [] for channel in CHANNELS.values()}
         self.failing = set()  # エラーを返すチャンネル ID
+        self.queued = []  # 発言の取得に、先に返す応答（429 など）
         self.calls = []
 
     def add(self, *messages, channel="999"):
@@ -70,6 +71,8 @@ class FakeDiscord:
             return base.response(401, {"message": "401: Unauthorized"})
         if method != "GET":
             raise AssertionError("受信係は Discord に書き込まない")
+        if self.queued:
+            return self.queued.pop(0)
         channel = parts.path.split("/")[-2]
         if channel in self.failing:
             return base.response(500, {"message": "Internal Server Error"})
@@ -138,6 +141,28 @@ class ListenTestCase(base.DiscordTestCase):
 
     def woken(self):
         return [bot for bot, _, _ in self.sent]
+
+    def resident(self):
+        """常駐と同じく、1 つの Listener（1 つの Client）で何回も poll する。時計を進める関数も返す。"""
+        clock = [1000.0]
+        self.stderr = io.StringIO()
+        for manager in (
+            mock.patch.object(common.time, "monotonic", lambda: clock[0]),
+            mock.patch.object(common, "http_send", self.discord),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(self.stderr),
+        ):
+            manager.__enter__()
+            self.addCleanup(manager.__exit__, None, None, None)
+        listener = listen.Listener(
+            common.Client(token_of("president")), CHANNELS, listen.load_settings(common.load_config()),
+            MEMBER_IDS, listen.load_state(),
+        )
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        return listener, advance
 
 
 class WakeRuleTest(ListenTestCase):
@@ -554,6 +579,122 @@ class GuardTest(ListenTestCase):
         self.listen_once()
 
         self.assertEqual({method for method, _ in self.discord.calls}, {"GET"})
+
+
+class LongRateLimitTest(ListenTestCase):
+    """待ちが長すぎて待たなかった rate limit の後、常駐の受信係が期限まで送らず、過ぎたら再開する。"""
+
+    def check_holds_until_deadline(self, first_response, first_result):
+        self.start()
+        listener, advance = self.resident()
+        self.discord.add(post(20, OWNER_ID))
+        self.discord.queued.append(first_response)
+        self.assertEqual(listener.poll(), first_result)
+        sent = len(self.discord.calls)
+
+        # 既定の間隔（10 秒）で何回まわっても、期限の前は Discord に送らない。
+        for _ in range(89):
+            advance(10)
+            self.assertFalse(listener.poll())
+        self.assertEqual(len(self.discord.calls), sent)
+        self.assertEqual(self.stderr.getvalue().count("Discord を見に行きません"), 1)
+
+        # 期限（900 秒）を過ぎたら再開し、止まっていたあいだの発言を拾う。
+        advance(20)
+        self.assertTrue(listener.poll())
+        self.assertGreater(len(self.discord.calls), sent)
+        self.assertEqual(self.woken(), [BOTS["president"]])
+
+    def test_long_retry_after_on_429(self):
+        self.check_holds_until_deadline(base.response(429, {"retry_after": 900}), False)
+
+    def test_long_reset_after_on_success(self):
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "900"}
+        self.check_holds_until_deadline(base.response(200, [], headers), False)
+
+
+class SaveOrderTest(ListenTestCase):
+    """位置と起こした回数の保存。二重に起こさないことと、起こし損ねないことの両方を確かめる。"""
+
+    def failing_save(self, fail_on):
+        """fail_on 回目の保存だけ失敗する save_state を差し込む。"""
+        real = listen.save_state
+        calls = []
+
+        def save(state):
+            calls.append(None)
+            if len(calls) == fail_on:
+                raise common.DiscordError("保存できません")
+            real(state)
+
+        patcher = mock.patch.object(listen, "save_state", save)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_message_is_not_skipped_when_a_later_save_fails(self):
+        # 1 回目の保存は成功、2 回目だけ失敗。保存の障害が解けた後も含めて、ちょうど 1 回起こす。
+        self.start()
+        self.discord.add(post(20, OWNER_ID))
+        self.failing_save(fail_on=2)
+        self.listen_once()
+        self.listen_once()
+
+        self.assertEqual(self.woken(), [BOTS["president"]])
+
+    def test_message_is_retried_once_when_its_save_fails(self):
+        self.listen_config["wake_limit"] = 1
+        self.save_config()
+        self.start()
+        self.discord.add(post(20, OWNER_ID))
+        self.failing_save(fail_on=1)
+        code, _, _ = self.listen_once()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.sent, [])
+
+        # 失敗した回の分を回数に数えていないので、上限 1 回でも次の回に起こせる。その後は二度起こさない。
+        self.listen_once()
+        self.listen_once()
+        self.assertEqual(self.woken(), [BOTS["president"]])
+
+    def test_saves_position_and_counts_once_before_first_send(self):
+        self.start()
+        self.discord.add(post(20, OWNER_ID, mentions=[MEMBER_IDS["producer"], MEMBER_IDS["talent-01"]]))
+        calls = self.failing_save(fail_on=0)
+        seen = []
+
+        def record(bot, subject, body):
+            state = json.loads((self.state_dir / listen.STATE_NAME).read_text(encoding="utf-8"))
+            seen.append((bot, len(calls), state["positions"]["999"], sorted(state["wakes"])))
+
+        with mock.patch.object(listen, "orca_send", record):
+            self.listen_once()
+
+        # 2 人とも、位置と 2 人ぶんの回数を書いた 1 回の保存の後に起こす。起こす途中の保存は無い。
+        self.assertEqual(
+            seen,
+            [
+                (BOTS["producer"], 1, "20", ["producer", "talent-01"]),
+                (BOTS["talent-01"], 1, "20", ["producer", "talent-01"]),
+            ],
+        )
+        self.assertEqual(len(calls), 1)
+
+    def test_partial_send_is_not_repeated(self):
+        # 1 人目は起こせて 2 人目で CLI が失敗しても、次の回に 1 人目を起こし直さない。
+        self.start()
+        self.discord.add(post(20, OWNER_ID, mentions=[MEMBER_IDS["producer"], MEMBER_IDS["talent-01"]]))
+
+        def flaky(bot, subject, body):
+            self.sent.append((bot, subject, body))
+            if bot == BOTS["talent-01"]:
+                raise common.DiscordError("Orca の CLI が失敗しました")
+
+        with mock.patch.object(listen, "orca_send", flaky):
+            self.listen_once()
+            self.listen_once()
+
+        self.assertEqual(self.woken(), [BOTS["producer"], BOTS["talent-01"]])
 
 
 class ConfigTest(ListenTestCase):

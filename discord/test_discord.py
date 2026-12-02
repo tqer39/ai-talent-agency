@@ -440,6 +440,58 @@ class RateLimitTest(DiscordTestCase):
         self.assertEqual(len(discord.calls), 2)
         self.assertEqual(discord.posts(), [])
 
+    def blocked_client(self, first_response):
+        """長い待ちを求める応答を 1 回受けた Client と、時計を進める関数を返す。"""
+        clock = [1000.0]
+        patcher = mock.patch.object(common.time, "monotonic", lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        discord = FakeDiscord(queued=[first_response])
+        patcher = mock.patch.object(common, "http_send", discord)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        return common.Client(TOKEN), discord, advance
+
+    def test_does_not_resend_before_long_retry_after_passes(self):
+        # 429 で 900 秒待てと言われたら、同じ Client は 900 秒たつまで送らない（常駐の受信係の再試行）。
+        client, discord, advance = self.blocked_client(response(429, {"retry_after": 900}))
+        with self.assertRaises(common.DiscordError):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), 1)
+
+        for seconds in (10, 889):
+            advance(seconds)
+            with self.assertRaisesRegex(common.DiscordError, "次に送れるまで"):
+                client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), 1)
+
+        advance(2)
+        self.assertEqual(len(client.channel_messages(CHANNEL_ID, 1)), 1)
+        self.assertEqual(len(discord.calls), 2)
+        self.assertEqual(self.sleeps, [])
+
+    def test_sends_again_after_long_reset_after_passes(self):
+        # 成功の応答で残り 0・リセットまで 900 秒。期限までは送らず、過ぎたらまた送れる。
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "900"}
+        client, discord, advance = self.blocked_client(response(200, [], headers))
+        self.assertEqual(client.channel_messages(CHANNEL_ID, 1), [])
+        self.assertAlmostEqual(client.wait_seconds(), 900)
+
+        advance(899)
+        with self.assertRaisesRegex(common.DiscordError, "次に送れるまで"):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), 1)
+
+        advance(2)
+        self.assertEqual(client.wait_seconds(), 0)
+        self.assertEqual(len(client.channel_messages(CHANNEL_ID, 1)), 1)
+        self.assertEqual(len(discord.calls), 2)
+        self.assertEqual(self.sleeps, [])
+
     def test_reports_discord_error_without_token(self):
         discord = FakeDiscord(queued=[response(403, {"message": "Missing Access", "code": 50001})])
         code, _, stderr = self.run_command(read, self.ARGV, discord)

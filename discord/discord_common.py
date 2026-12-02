@@ -166,8 +166,20 @@ def _retry_wait(data, headers):
 class Client:
     def __init__(self, token):
         self._token = token
-        # 残りが 0 で、リセットまでが長すぎて待たなかった秒数。次のリクエストを送らせない。
-        self._unwaited_reset = None
+        # 待ちが長すぎて待たなかったときの、次に送ってよい時刻。それまでは送らせない。
+        # 残りの秒数ではなく時刻で持つ。常駐の受信係が、期限を過ぎたらまた送れるようにするため。
+        # 壁時計の変更に左右されないよう、time.monotonic の値で持つ。
+        self._blocked_until = None
+
+    def wait_seconds(self):
+        """次に送ってよくなるまでの秒数を返す。いま送ってよければ 0。"""
+        if self._blocked_until is None:
+            return 0.0
+        remaining = self._blocked_until - time.monotonic()
+        if remaining <= 0:
+            self._blocked_until = None
+            return 0.0
+        return remaining
 
     def request(self, method, path, params=None, payload=None):
         try:
@@ -177,10 +189,11 @@ class Client:
             raise DiscordError(str(error).replace(self._token, "（トークン）")) from None
 
     def _request(self, method, path, params, payload):
-        if self._unwaited_reset is not None:
+        remaining = self.wait_seconds()
+        if remaining:
             raise DiscordError(
-                f"rate limit の残りが 0 で、次に送れるまで {self._unwaited_reset:.0f} 秒あります。"
-                f"{MAX_WAIT_SECONDS:.0f} 秒を超えるので、待たず、次のリクエストも送らずにやめました。"
+                f"rate limit で、次に送れるまで {remaining:.0f} 秒あります。"
+                f"{MAX_WAIT_SECONDS:.0f} 秒を超える待ちなので、待たず、次のリクエストも送らずにやめました。"
             )
         url = API_BASE + path
         if params:
@@ -201,6 +214,8 @@ class Client:
                     break
                 wait = _retry_wait(data, response_headers)
                 if wait > MAX_WAIT_SECONDS:
+                    # 待たずにやめるが、同じ Client を使い続ける常駐の受信係が、期限の前に送り直さないようにする。
+                    self._blocked_until = time.monotonic() + wait
                     raise DiscordError(
                         f"rate limit（HTTP 429）の待ち時間が {MAX_WAIT_SECONDS:.0f} 秒を"
                         "超えるので、待たずにやめました。"
@@ -212,7 +227,7 @@ class Client:
             if response_headers.get("x-ratelimit-remaining") == "0":
                 wait = _seconds(response_headers.get("x-ratelimit-reset-after"))
                 if wait and wait > MAX_WAIT_SECONDS:
-                    self._unwaited_reset = wait
+                    self._blocked_until = time.monotonic() + wait
                 elif wait:
                     time.sleep(wait)
 

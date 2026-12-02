@@ -3,6 +3,8 @@
 import http.client
 import json
 import math
+import os
+import pwd
 import re
 import subprocess
 import sys
@@ -11,7 +13,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # トークンを送ってよいのは、この接続先だけ。
@@ -29,6 +31,11 @@ MAX_PAGE_SIZE = 100
 DISCORD_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = DISCORD_DIR / "config.local.json"
 MEMBERS_DIR = DISCORD_DIR.parent / "members"
+# 排他用のファイルと、受信係が読んだ位置を置く場所。同じ OS ユーザーのどの起動からも
+# 同じ場所になるよう、TMPDIR や HOME などの環境変数を使わない。
+CACHE_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Caches" / "ai-talent-agency-discord"
+# 表示する時刻は日本時間。日本に夏時間はないので、固定の +9 時間で足りる（tzdata に頼らない）。
+JST = timezone(timedelta(hours=9), "JST")
 
 
 class DiscordError(Exception):
@@ -223,11 +230,16 @@ class Client:
             f"rate limit（HTTP 429）が続いたので、{MAX_RETRIES} 回の再試行でやめました。"
         )
 
-    def channel_messages(self, channel, limit, before=None):
-        """チャンネルの発言を新しい順に返す（Discord の返す順のまま）。"""
+    def channel_messages(self, channel, limit, before=None, after=None):
+        """チャンネルの発言を新しい順に返す（Discord の返す順のまま）。
+
+        before はその ID より前、after はその ID より後の発言に絞る。
+        """
         params = {"limit": limit}
         if before:
             params["before"] = before
+        if after:
+            params["after"] = after
         return self.request("GET", f"/channels/{channel}/messages", params=params)
 
 

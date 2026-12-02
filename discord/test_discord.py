@@ -13,6 +13,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -288,7 +289,7 @@ class ReadTest(DiscordTestCase):
 
         self.assertEqual(code, 0)
         lines = stdout.splitlines()
-        time = common.sent_at(history[1]).astimezone().strftime("%Y-%m-%d %H:%M")
+        time = common.sent_at(history[1]).astimezone(common.JST).strftime("%Y-%m-%d %H:%M")
         self.assertEqual(lines[0], f"{time} 社長: 一番目")
         self.assertTrue(lines[1].endswith(" プロデューサー: 二番目"))
         method, url, headers, _ = discord.calls[0]
@@ -299,6 +300,16 @@ class ReadTest(DiscordTestCase):
     def test_rejects_limit_over_100(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             read.main(["--as", "producer", "--channel", "会議室", "--limit", "101"])
+
+    def test_shows_time_in_japan_time_regardless_of_local_timezone(self):
+        history = [message(1, "222", "プロデューサー", "夜の発言", minutes_ago=0)]
+        history[0]["timestamp"] = "2026-12-02T15:30:00.000000+00:00"
+        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            _, stdout, _ = self.run_command(read, self.ARGV, FakeDiscord(history))
+
+        self.assertEqual(stdout, "2026-12-03 00:30 プロデューサー: 夜の発言\n")
 
 
     def test_makes_terminal_control_characters_visible(self):

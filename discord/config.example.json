@@ -3,5 +3,17 @@
     "会議室": "000000000000000000",
     "雑談": "000000000000000000"
   },
-  "say_limit": 10
+  "say_limit": 10,
+  "listen": {
+    "watcher": "president",
+    "interval_seconds": 10,
+    "owner_user_id": "000000000000000000",
+    "orca_bots": {
+      "president": "<Orca のボット名>",
+      "producer": "<Orca のボット名>",
+      "talent-01": "<Orca のボット名>"
+    },
+    "wake_limit": 10,
+    "wake_window_minutes": 30
+  }
 }

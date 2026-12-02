@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""チャンネルの直近の会話を、古い順に「時刻 発言者: 本文」で表示する。"""
+"""チャンネルの直近の会話を、古い順に「時刻 発言者: 本文」で表示する。時刻は日本時間。"""
 
 import argparse
 import sys
@@ -20,7 +20,8 @@ def limit_value(value):
 
 
 def format_message(message):
-    time = common.sent_at(message).astimezone().strftime("%Y-%m-%d %H:%M")
+    # オーナーが読む時刻なので、実行環境のタイムゾーンによらず日本時間で表示する。
+    time = common.sent_at(message).astimezone(common.JST).strftime("%Y-%m-%d %H:%M")
     author = message.get("author", {})
     name = common.visible(str(author.get("global_name") or author.get("username") or "（不明）"))
     # 本文の 2 行目以降は字下げし、「時刻 発言者:」で始まる行を本文で偽装できないようにする。

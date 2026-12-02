@@ -4,6 +4,7 @@
     "雑談": "000000000000000000"
   },
   "say_limit": 10,
+  "say_max_chars": 300,
   "listen": {
     "watcher": "president",
     "interval_seconds": 10,

@@ -27,6 +27,8 @@ DEFAULT_RETRY_WAIT_SECONDS = 1.0
 MAX_WAIT_SECONDS = 600.0
 HTTP_TIMEOUT_SECONDS = 30
 MAX_PAGE_SIZE = 100
+# 回数だけの上限だと 1 通に詰め込み、会話ではなく報告の交換になった。1 通を短くして、やり取りにする。
+DEFAULT_SAY_MAX_CHARS = 300
 
 DISCORD_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = DISCORD_DIR / "config.local.json"
@@ -65,6 +67,14 @@ def load_config():
     if not isinstance(config, dict) or not isinstance(config.get("channels"), dict):
         raise DiscordError(f"設定ファイル {CONFIG_PATH} に channels がありません。")
     return config
+
+
+def say_max_chars(config):
+    """say の 1 通の文字数の上限。受信係も、起こすときの案内に同じ値を使う。"""
+    limit = config.get("say_max_chars", DEFAULT_SAY_MAX_CHARS)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise DiscordError("設定ファイルの say_max_chars は 1 以上の整数にしてください。")
+    return limit
 
 
 def channel_id(config, name):

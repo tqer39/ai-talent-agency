@@ -332,8 +332,18 @@ class WakeMessageTest(ListenTestCase):
         self.assertIn("discord/read --as producer --channel 会議室", body)
         self.assertIn("discord/say --as producer --channel 会議室", body)
         self.assertIn("返事が要らなければ、発言しなくてかまいません", body)
+        self.assertIn("1 通 300 字まで、1 つの話題で 1 人 5 回まで", body)
         self.assertIn(f"talent-01 は <@{MEMBER_IDS['talent-01']}>", body)
         self.assertNotIn(SECRET_TEXT, subject + body)
+
+    def test_message_shows_max_chars_from_config(self):
+        self.write_config({"channels": CHANNELS, "listen": self.listen_config, "say_max_chars": 120})
+        self.start()
+        self.discord.add(post(20, OWNER_ID))
+        self.listen_once()
+
+        _, _, body = self.sent[0]
+        self.assertIn("1 通 120 字まで", body)
 
     def test_message_for_unnamed_owner_post_says_why_president_receives_it(self):
         self.start()
@@ -754,6 +764,8 @@ class ConfigTest(ListenTestCase):
         self.assertEqual(settings["watcher"], "president")
         self.assertEqual(settings["interval"], listen.DEFAULT_INTERVAL_SECONDS)
         self.assertEqual(settings["wake_limit"], listen.DEFAULT_WAKE_LIMIT)
+        self.assertEqual(settings["max_chars"], common.DEFAULT_SAY_MAX_CHARS)
+        self.assertEqual(example["say_max_chars"], 300)
         self.assertEqual(set(example["channels"].values()) | {settings["owner"]}, {"0" * 18})
 
 

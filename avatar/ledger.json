@@ -1,5 +1,12 @@
 {
   "members": {
+    "general-affairs": {
+      "command": "avatar/make",
+      "created_on": "2026-12-03",
+      "file": "avatar/provisional/general-affairs.png",
+      "kind": "provisional",
+      "sha256": "40d5d4cad4218c112f0a53aa7055fc65a528ac0a182c6e879958427b2ad44e44"
+    },
     "president": {
       "command": "avatar/make",
       "created_on": "2026-12-03",

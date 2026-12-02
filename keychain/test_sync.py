@@ -37,7 +37,10 @@ VALUES = {
     "president": "value-president-NOT-REAL",
     "producer": "value-producer-NOT-REAL",
     "talent-01": "value-talent-01-NOT-REAL",
+    "general-affairs": "value-general-affairs-NOT-REAL",
 }
+# 対応表（map.json）の件数。メンバーが増えたら VALUES に足す。
+TOTAL = len(VALUES)
 OLD_VALUE = "old-value-NOT-REAL"
 DISCORD_SERVICE = "ai-talent-agency-discord"
 OP_ITEM = (sync.OP_KEYCHAIN_SERVICE, sync.OP_KEYCHAIN_ACCOUNT)
@@ -157,8 +160,8 @@ class SyncTest(SyncTestCase):
         for member, value in VALUES.items():
             self.assertEqual(self.stored(member), value)
             self.assertIn(f"写しました: discord-{member}", out)
-        self.assertIn("3 件のうち 3 件を写しました。", out)
-        self.assertEqual(len(self.system.commands("op")), 3)
+        self.assertIn(f"{TOTAL} 件のうち {TOTAL} 件を写しました。", out)
+        self.assertEqual(len(self.system.commands("op")), TOTAL)
 
     def test_overwrites_existing_value(self):
         self.system.keychain[(DISCORD_SERVICE, "president")] = OLD_VALUE
@@ -169,7 +172,7 @@ class SyncTest(SyncTestCase):
     def test_value_goes_through_stdin_not_arguments(self):
         self.run_sync()
         writes = self.system.writes()
-        self.assertEqual(len(writes), 3)
+        self.assertEqual(len(writes), TOTAL)
         self.assertIn(VALUES["president"], writes[0][1])
 
     def test_quotes_and_backslashes_survive(self):
@@ -189,7 +192,7 @@ class SyncTest(SyncTestCase):
         self.assertIn(reference("producer"), err)
         self.assertIsNone(self.stored("producer"))
         self.assertEqual(self.stored("talent-01"), VALUES["talent-01"])
-        self.assertIn("3 件のうち 2 件を写しました。", out)
+        self.assertIn(f"{TOTAL} 件のうち {TOTAL - 1} 件を写しました。", out)
 
 
 class CheckTest(SyncTestCase):
@@ -212,7 +215,7 @@ class CheckTest(SyncTestCase):
         code, out, err = self.run_sync("--check")
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
-        self.assertIn("一致 3 件", out)
+        self.assertIn(f"一致 {TOTAL} 件", out)
 
     def test_missing_reference(self):
         del self.system.vault[reference("president")]
@@ -286,7 +289,7 @@ class ErrorTest(SyncTestCase):
                 self.assertIn(expected, err)
                 self.assertIn("写しませんでした", err)
                 self.assertIsNone(self.stored("president"))
-                self.assertEqual(len(self.system.writes()), 2)
+                self.assertEqual(len(self.system.writes()), TOTAL - 1)
 
     def line_length(self, member, value):
         escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
@@ -319,8 +322,8 @@ class ErrorTest(SyncTestCase):
         self.assertIn("長すぎ", err)
         self.assertIn("写しませんでした", err)
         self.assertEqual(self.stored("president"), OLD_VALUE)
-        self.assertEqual(len(self.system.writes()), 2)
-        self.assertIn("3 件のうち 2 件を写しました。", out)
+        self.assertEqual(len(self.system.writes()), TOTAL - 1)
+        self.assertIn(f"{TOTAL} 件のうち {TOTAL - 1} 件を写しました。", out)
 
     def test_limit_counts_the_escaped_line(self):
         # エスケープ前は上限に収まるが、エスケープすると 2 倍になって越える。
@@ -331,7 +334,7 @@ class ErrorTest(SyncTestCase):
         self.assertEqual(code, 1)
         self.assertIn("長すぎ", err)
         self.assertIsNone(self.stored("president"))
-        self.assertEqual(len(self.system.writes()), 2)
+        self.assertEqual(len(self.system.writes()), TOTAL - 1)
 
     def test_limit_counts_names_from_the_map(self):
         # 値は短くても、対応表の名前が長いと 1 行に収まらない。
@@ -349,7 +352,7 @@ class ErrorTest(SyncTestCase):
         code, out, err = self.run_sync()
         self.assertEqual(code, 1)
         self.assertIn("書けません（security の終了コード 45）", err)
-        self.assertIn("3 件のうち 0 件", out)
+        self.assertIn(f"{TOTAL} 件のうち 0 件", out)
 
     def test_write_is_verified_by_reading_back(self):
         self.system.write_other_value = True

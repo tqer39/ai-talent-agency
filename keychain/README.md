@@ -54,6 +54,7 @@ security add-generic-password -s ai-talent-agency-op -a service-account -w
 | `discord-president` | 社長のボットのトークン | `ai-talent-agency-discord` / `president` |
 | `discord-producer` | プロデューサーのボットのトークン | `ai-talent-agency-discord` / `producer` |
 | `discord-talent-01` | タレントのボットのトークン | `ai-talent-agency-discord` / `talent-01` |
+| `discord-general-affairs` | 総務のボットのトークン | `ai-talent-agency-discord` / `general-affairs` |
 
 ### 5. 写して、確かめる
 
@@ -74,7 +75,8 @@ keychain/sync
 写しました: discord-president（キーチェーン ai-talent-agency-discord / president）
 写しました: discord-producer（キーチェーン ai-talent-agency-discord / producer）
 写しました: discord-talent-01（キーチェーン ai-talent-agency-discord / talent-01）
-3 件のうち 3 件を写しました。
+写しました: discord-general-affairs（キーチェーン ai-talent-agency-discord / general-affairs）
+4 件のうち 4 件を写しました。
 ```
 
 ```sh

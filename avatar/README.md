@@ -66,7 +66,7 @@ avatar/set --as president --check
 avatar/set --as president
 ```
 
-`--as` には `members/` のファイル名を入れる。1 回に 1 人。トークンは `discord/` の部品でキーチェーンから読み、守り（表示しない、送り先は `https://discord.com` だけ、リダイレクトに従わない、rate limit の扱い）もそのまま使う（[`discord/`](../discord/) の「トークンの守り」「rate limit」）。
+`--as` には `members/` のファイル名を入れる。1 回に 1 人。設定の前に、設定する画像を当人に 1 回見せる（[会社のルール](../company/rules.md) の「アカウントの見た目と名前」）。`set` はトークンに触れるので、`--check` も含めて、動かすのは一次請け（オーナーの窓口のボット）。総務は、台帳と `--check` の結果を確かめる。トークンは `discord/` の部品でキーチェーンから読み、守り（表示しない、送り先は `https://discord.com` だけ、リダイレクトに従わない、rate limit の扱い）もそのまま使う（[`discord/`](../discord/) の「トークンの守り」「rate limit」）。
 
 `set` は、台帳にあるファイルを `PATCH /users/@me` で送り、Discord が返したアイコンのハッシュと設定した時刻を台帳に書く。台帳が変わるので、設定した後はコミットする。
 

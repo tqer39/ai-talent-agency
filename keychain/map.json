@@ -17,6 +17,12 @@
       "op_reference": "op://mujin-geinou/discord-talent-01/credential",
       "keychain_service": "ai-talent-agency-discord",
       "keychain_account": "talent-01"
+    },
+    {
+      "name": "discord-general-affairs",
+      "op_reference": "op://mujin-geinou/discord-general-affairs/credential",
+      "keychain_service": "ai-talent-agency-discord",
+      "keychain_account": "general-affairs"
     }
   ]
 }

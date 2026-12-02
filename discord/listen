@@ -126,6 +126,7 @@ def load_settings(config):
         "bots": dict(bots),
         "wake_limit": wake_limit,
         "window_minutes": window,
+        "max_chars": common.say_max_chars(config),
     }
 
 
@@ -402,6 +403,7 @@ class Listener:
             "返事が要るときだけ、発言してください。",
             f"  discord/say --as {member} --channel {channel_name} --text-file <本文のファイル>",
             "",
+            f"発言は 1 通 {self.settings['max_chars']} 字まで、1 つの話題で 1 人 5 回までです。",
             "返事が要らなければ、発言しなくてかまいません。",
         ]
         if mentions:

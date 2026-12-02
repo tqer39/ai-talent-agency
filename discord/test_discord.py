@@ -151,7 +151,50 @@ class SayTest(DiscordTestCase):
         self.assertEqual(code, 0)
         self.assertEqual(discord.posts()[0]["content"], "ファイルからの本文")
 
+    def test_accepts_300_characters(self):
+        discord = FakeDiscord()
+        argv = ["--as", "president", "--channel", "会議室", "--text", "あ" * 300]
+        code, _, _ = self.run_command(say, argv, discord)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(len(discord.posts()[0]["content"]), 300)
+
+    def test_rejects_more_than_300_characters_without_cutting(self):
+        discord = FakeDiscord()
+        argv = ["--as", "president", "--channel", "会議室", "--text", "あ" * 301]
+        code, _, stderr = self.run_command(say, argv, discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("301 文字", stderr)
+        self.assertIn("上限は 300 文字", stderr)
+        self.assertEqual(discord.calls, [])
+
+    def test_max_chars_can_be_changed_in_config(self):
+        self.write_config({"channels": {"会議室": CHANNEL_ID}, "say_max_chars": 5})
+        discord = FakeDiscord()
+        code, _, _ = self.run_command(say, self.ARGV, discord)
+        self.assertEqual(code, 0)
+
+        argv = ["--as", "president", "--channel", "会議室", "--text", "こんにちは。"]
+        code, _, stderr = self.run_command(say, argv, discord)
+        self.assertNotEqual(code, 0)
+        self.assertIn("6 文字", stderr)
+        self.assertIn("上限は 5 文字", stderr)
+        self.assertEqual(len(discord.posts()), 1)
+
+    def test_rejects_invalid_max_chars_in_config(self):
+        for value in (0, -1, 1.5, "300", True, None):
+            with self.subTest(value=value):
+                self.write_config({"channels": {"会議室": CHANNEL_ID}, "say_max_chars": value})
+                discord = FakeDiscord()
+                code, _, stderr = self.run_command(say, self.ARGV, discord)
+
+                self.assertNotEqual(code, 0)
+                self.assertIn("say_max_chars", stderr)
+                self.assertEqual(discord.calls, [])
+
     def test_accepts_2000_characters(self):
+        self.write_config({"channels": {"会議室": CHANNEL_ID}, "say_max_chars": 2000})
         discord = FakeDiscord()
         argv = ["--as", "president", "--channel", "会議室", "--text", "あ" * 2000]
         code, _, _ = self.run_command(say, argv, discord)
@@ -160,12 +203,15 @@ class SayTest(DiscordTestCase):
         self.assertEqual(len(discord.posts()[0]["content"]), 2000)
 
     def test_rejects_more_than_2000_characters(self):
+        # 設定で上限を上げても、Discord 自体の上限は越えられない。
+        self.write_config({"channels": {"会議室": CHANNEL_ID}, "say_max_chars": 5000})
         discord = FakeDiscord()
         argv = ["--as", "president", "--channel", "会議室", "--text", "あ" * 2001]
         code, _, stderr = self.run_command(say, argv, discord)
 
         self.assertNotEqual(code, 0)
         self.assertIn("2001 文字", stderr)
+        self.assertIn("2000 文字", stderr)
         self.assertEqual(discord.calls, [])
 
     def test_refuses_when_say_limit_reached(self):

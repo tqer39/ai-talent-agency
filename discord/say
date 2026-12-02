@@ -11,6 +11,7 @@ from pathlib import Path
 
 import discord_common as common
 
+# Discord 自体の上限。設定の say_max_chars を上げても、これは越えられない。
 MAX_CONTENT_LENGTH = 2000
 DEFAULT_SAY_LIMIT = 10
 SAY_LIMIT_WINDOW = timedelta(minutes=30)
@@ -36,6 +37,14 @@ def read_text(args):
             "切らずに中止しました。短くするか、分けて投稿してください。"
         )
     return text
+
+
+def check_length(text, limit):
+    if len(text) > limit:
+        raise common.DiscordError(
+            f"本文が {len(text)} 文字あります。1 通の上限は {limit} 文字です。"
+            "切らずに中止しました。短くしてください。"
+        )
 
 
 def say_limit(config):
@@ -96,6 +105,7 @@ def run(args):
     config = common.load_config()
     channel = common.channel_id(config, args.channel)
     limit = say_limit(config)
+    check_length(text, common.say_max_chars(config))
     client = common.Client(common.get_token(args.member))
 
     with member_lock(args.member):

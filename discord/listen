@@ -30,6 +30,9 @@ ORCA_TIMEOUT_SECONDS = 60
 ORCA_SENDER_VARIABLES = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
 # 人やボットが書いた発言の種類（0: 通常、19: 返信）。参加の通知やピン留めなどでは起こさない。
 SPOKEN_MESSAGE_TYPES = (0, 19)
+# 新しい発言のないスレッドは読まずに済ませるが、この回数に 1 回は、進行中のスレッドをすべて読む。
+# スレッドの一覧の「最後の発言」が古いまま返ってきても、発言を拾い損ね続けないため。
+FULL_SWEEP_EVERY = 6
 STATE_DIR = common.CACHE_DIR
 STATE_NAME = "listen-state.json"
 LOCK_NAME = "listen.lock"
@@ -127,6 +130,7 @@ def load_settings(config):
         "wake_limit": wake_limit,
         "window_minutes": window,
         "max_chars": common.say_max_chars(config),
+        "thread_channels": common.thread_channels(config),
     }
 
 
@@ -165,7 +169,7 @@ def load_state():
     wakes = state.get("wakes") if isinstance(state, dict) else None
     if (
         not isinstance(positions, dict)
-        or not all(_is_id(position) for position in positions.values())
+        or not all(common.is_id(position) for position in positions.values())
         or not isinstance(wakes, dict)
         or not all(
             isinstance(times, list) and all(_number(time, 0) is not None for time in times)
@@ -192,10 +196,6 @@ def save_state(state):
         raise common.DiscordError(f"読んだ位置を {path} に保存できません: {error.strerror}") from None
 
 
-def _is_id(value):
-    return isinstance(value, str) and value.isdecimal()
-
-
 def _author_id(message):
     author = message.get("author") if isinstance(message, dict) else None
     return author.get("id") if isinstance(author, dict) else None
@@ -205,6 +205,11 @@ class Listener:
     def __init__(self, client, channels, settings, member_ids, state, dry_run=False):
         self.client = client
         self.channels = channels  # チャンネル名 → チャンネル ID
+        self.names = {channel: name for name, channel in channels.items()}
+        self.guilds = {}  # チャンネル ID → サーバー ID（起動のあいだ変わらないので、1 回だけ聞く）
+        # 前にスレッドの一覧を取る直前の、読んだ位置の写し。初めて見るスレッドの読み始めに使う。
+        self.baseline = dict(state["positions"])
+        self.polls = 0
         self.settings = settings
         self.member_ids = member_ids  # 型番 → Discord のユーザー ID
         self.members_by_id = {user_id: member for member, user_id in member_ids.items()}
@@ -218,7 +223,7 @@ class Listener:
             save_state(self.state)
 
     def poll(self):
-        """すべてのチャンネルを 1 回ずつ見る。1 つでも失敗したら False を返す。"""
+        """すべてのチャンネルと、その下の進行中のスレッドを見る。1 つでも失敗したら False を返す。"""
         # 長い rate limit の待ちが要るあいだは、Discord に送らない。期限を過ぎたら、次の回から再開する。
         wait = self.client.wait_seconds()
         if wait:
@@ -232,15 +237,74 @@ class Listener:
         self.announced_wait = False
 
         succeeded = True
-        for name, channel in self.channels.items():
+        places = [{"name": name, "id": channel, "thread": None} for name, channel in self.channels.items()]
+        # スレッドの一覧は、チャンネルを読む前に取る。初めて見るスレッドの読み始めを、
+        # チャンネルの位置が進む前に決めるため。
+        try:
+            places += self.thread_places()
+        except common.DiscordError as error:
+            succeeded = False
+            print(f"{self.stamp()} スレッドの一覧 エラー: {common.visible(str(error))}", file=sys.stderr)
+        for place in places:
             try:
-                self.poll_channel(name, channel)
+                self.poll_channel(place)
             except common.DiscordError as error:
                 succeeded = False
-                print(f"{self.stamp()} {name} エラー: {common.visible(str(error))}", file=sys.stderr)
+                print(f"{self.stamp()} {self.label(place)} エラー: {common.visible(str(error))}", file=sys.stderr)
         return succeeded
 
-    def poll_channel(self, name, channel):
+    def thread_places(self):
+        """設定されたチャンネルの下の、進行中の公開スレッドのうち、今回読むものを返す。
+
+        進行中のスレッドの一覧は、サーバーにつき 1 回のリクエストで取れる。新しく作られたスレッドも
+        ここに入るので、再起動なしで見張りに入る。一覧には各スレッドの最後の発言の ID が付くので、
+        読んだ位置より後の発言があるスレッドだけを読む。スレッドが増えても、リクエストは増えない。
+        """
+        positions = self.state["positions"]
+        snapshot = dict(positions)
+        self.polls += 1
+        sweep = self.polls % FULL_SWEEP_EVERY == 1
+        places = []
+        for guild in sorted({self.guild_of(channel) for channel in self.channels.values()}):
+            for thread in self.client.active_threads(guild):
+                name = self.names.get(thread.get("parent_id"))
+                if name is None:
+                    continue
+                if thread["id"] not in positions:
+                    self.advance(thread["id"], self.first_position(thread))
+                last = thread.get("last_message_id")
+                if sweep or (common.is_id(last) and int(last) > int(positions[thread["id"]])):
+                    places.append({"name": name, "id": thread["id"], "thread": thread})
+        self.baseline = snapshot
+        return places
+
+    def first_position(self, thread):
+        """初めて見るスレッドの、読み始めの位置を返す。
+
+        親のチャンネルをすでに見張っていたなら、前に一覧を取る直前の、親の位置から読む。
+        このスレッドはその一覧に無かったので、中の発言はすべてその位置より後で、まだ誰も起こしていない。
+        親のチャンネルも初めてなら、過去の発言で起こさないよう、いまの最後の発言を読んだ位置にする。
+        """
+        start = self.baseline.get(thread["parent_id"])
+        if start is not None:
+            return start
+        last = thread.get("last_message_id")
+        return last if common.is_id(last) else thread["id"]
+
+    def guild_of(self, channel):
+        if channel not in self.guilds:
+            self.guilds[channel] = self.client.guild_of(channel)
+        return self.guilds[channel]
+
+    @staticmethod
+    def label(place):
+        """表示に使う場所の名前。スレッドの名前は外部の入力なので、制御文字を見える表記にする。"""
+        if place["thread"] is None:
+            return place["name"]
+        return f"{place['name']} スレッド「{common.visible(place['thread']['name'])}」（{place['id']}）"
+
+    def poll_channel(self, place):
+        channel = place["id"]
         positions = self.state["positions"]
         if channel not in positions:
             # 初めて見るチャンネルでは、過去の発言で起こさない。いまの最後の発言を読んだ位置にする。
@@ -253,7 +317,7 @@ class Listener:
             for message_id in sorted(page, key=int):
                 if int(message_id) <= int(positions[channel]):
                     continue
-                self.handle(name, channel, message_id, page[message_id])
+                self.handle(place, message_id, page[message_id])
             # 100 通ちょうど返ったら、続きがあるかもしれない。位置が進まなければ、そこでやめる。
             if len(page) < common.MAX_PAGE_SIZE or positions[channel] == start:
                 return
@@ -283,10 +347,10 @@ class Listener:
         return {
             message["id"]: message
             for message in messages
-            if isinstance(message, dict) and _is_id(message.get("id"))
+            if isinstance(message, dict) and common.is_id(message.get("id"))
         }
 
-    def handle(self, channel_name, channel, message_id, message):
+    def handle(self, place, message_id, message):
         """発言 1 通を処理する。
 
         読んだ位置と、この発言で起こす全員ぶんの回数を、1 回の保存で書いてから起こす。
@@ -294,6 +358,7 @@ class Listener:
         保存した後は書き込みが無いので、起こしている途中で保存に失敗して発言を飛ばすことがない。
         途中で止まっても、位置は保存済みなので、同じ発言で二度起こさない。
         """
+        channel = place["id"]
         positions = self.state["positions"]
         before = (positions[channel], dict(self.state["wakes"]))
         positions[channel] = message_id
@@ -309,11 +374,11 @@ class Listener:
         if kind is None:
             return
         results = [
-            self.wake(member, channel_name, kind, named) if allowed else self.limit_text(member)
+            self.wake(member, place, kind, named, message_id) if allowed else self.limit_text(member)
             for member, named, allowed in counted
         ]
         outcome = "、".join(results) if results else "誰も起こしません"
-        print(f"{self.stamp()} {channel_name} {kind} → {outcome}", flush=True)
+        print(f"{self.stamp()} {self.label(place)} {kind} → {outcome}", flush=True)
 
     def decide(self, message):
         """発言者の種類と、起こす相手の一覧 [(型番, 名指しされたか)] を返す。
@@ -321,14 +386,14 @@ class Listener:
         判定には Discord の返すデータだけを使い、本文は見ない。
         """
         author = message.get("author") if isinstance(message.get("author"), dict) else {}
-        author_id = author.get("id") if _is_id(author.get("id")) else None
+        author_id = author.get("id") if common.is_id(author.get("id")) else None
 
         mentions = message.get("mentions") if isinstance(message.get("mentions"), list) else []
         named_ids = [mention.get("id") for mention in mentions if isinstance(mention, dict)]
         named_ids.append(_author_id(message.get("referenced_message")))
         named = []
         for user_id in named_ids:
-            member = self.members_by_id.get(user_id) if _is_id(user_id) else None
+            member = self.members_by_id.get(user_id) if common.is_id(user_id) else None
             # 同じ発言で同じメンバーを二度起こさない（メンションと返信が重なる場合）。
             if member and member not in named:
                 named.append(member)
@@ -340,7 +405,7 @@ class Listener:
         if author_id == self.settings["owner"] and not author.get("bot"):
             # 起こせない相手（設定にないメンバーなど）宛てでも、名指しのある発言として扱う。
             # 名指しされていない president を起こさない。オーナー自身への返信は名指しに数えない。
-            if any(_is_id(user_id) and user_id != author_id for user_id in named_ids):
+            if any(common.is_id(user_id) and user_id != author_id for user_id in named_ids):
                 return OWNER, [(member, True) for member in named]
             return OWNER, [(OWNER_DEFAULT_MEMBER, False)]
         # 事務所にいるのはオーナーとメンバーだけ。それ以外（ほかのボット、webhook など）では起こさない。
@@ -364,25 +429,27 @@ class Listener:
             f"（{self.settings['window_minutes']:g} 分に {self.settings['wake_limit']} 回の上限）"
         )
 
-    def wake(self, member, channel_name, kind, named):
+    def wake(self, member, place, kind, named, message_id):
         """メンバーを 1 人起こし、結果を表す文を返す。回数は、先に count_wake で数えて保存してある。"""
         if self.dry_run:
             return f"{member} を起こすはずでした（--dry-run）"
+        where = f"「{place['name']}」" + ("のスレッド" if place["thread"] else "")
         try:
             orca_send(
                 self.settings["bots"][member],
-                f"Discord「{channel_name}」で発言がありました",
-                self.wake_body(member, channel_name, kind, named),
+                f"Discord{where}で発言がありました",
+                self.wake_body(member, place, kind, named, message_id),
             )
         except common.DiscordError as error:
             print(
-                f"{self.stamp()} {channel_name} {member} を起こせません: {common.visible(str(error))}",
+                f"{self.stamp()} {self.label(place)} {member} を起こせません: {common.visible(str(error))}",
                 file=sys.stderr,
             )
             return f"{member} を起こせませんでした"
         return f"{member} を起こしました"
 
-    def wake_body(self, member, channel_name, kind, named):
+    def wake_body(self, member, place, kind, named, message_id):
+        channel_name = place["name"]
         speaker = "オーナーから" if kind == OWNER else f"メンバーの {kind} から"
         if named:
             reason = f"{speaker}、あなた（{member}）宛ての発言（メンションか返信）がありました。"
@@ -391,21 +458,57 @@ class Listener:
                 f"{speaker}、名指しのない発言がありました。"
                 f"名指しのないオーナーの発言は {member} が受ける決まりです。"
             )
+        command = f"--as {member} --channel {channel_name}"
+        text = "--text-file <本文のファイル>"
+        if place["thread"] is not None:
+            # コマンドには、名前ではなく ID を書く。名前は外部の入力で、同じ名前のスレッドもありうる。
+            thread = place["id"]
+            lines = [
+                f"Discord の「{channel_name}」のスレッド「{common.visible(place['thread']['name'])}」"
+                f"（スレッド ID {thread}）で、{reason}",
+                f"答える発言のメッセージ ID は {message_id} です。",
+                "",
+                "発言の本文は、このメッセージに写していません。先に読んでください。",
+                f"  discord/read {command} --thread {thread}",
+                "",
+                "返事が要るときだけ、同じスレッドの中で発言してください。",
+                f"  discord/say {command} --thread {thread} {text}",
+            ]
+        elif channel_name in self.settings["thread_channels"]:
+            lines = [
+                f"Discord の「{channel_name}」の直下で、{reason}",
+                f"答える発言のメッセージ ID は {message_id} です。",
+                "",
+                "発言の本文は、このメッセージに写していません。先に読んでください。",
+                f"  discord/read {command}",
+                "その発言にすでにスレッドがあれば、続きはその中にあります。",
+                f"  discord/read {command} --thread {message_id}",
+                "",
+                "返事が要るときだけ、その発言のスレッドの中で発言してください。チャンネルの直下では答えません。",
+                f"  discord/say {command} --reply-to {message_id} {text}",
+                "スレッドがまだ無ければ、その発言から作ってから投稿します。すでにあれば、その中に投稿します。",
+                "新しく作るときは、--thread-name <スレッド名> で話題が分かる短い名前を付けてください"
+                "（省くと「日時 の発言」になります）。",
+            ]
+        else:
+            lines = [
+                f"Discord の「{channel_name}」で、{reason}",
+                f"答える発言のメッセージ ID は {message_id} です。",
+                "",
+                "発言の本文は、このメッセージに写していません。先に読んでください。",
+                f"  discord/read {command}",
+                "",
+                "返事が要るときだけ、発言してください。",
+                f"  discord/say {command} {text}",
+            ]
+        lines += [
+            "",
+            f"発言は 1 通 {self.settings['max_chars']} 字まで、1 つの話題（1 つのスレッド）で 1 人 5 回までです。",
+            "返事が要らなければ、発言しなくてかまいません。",
+        ]
         mentions = "、".join(
             f"{other} は <@{user_id}>" for other, user_id in self.member_ids.items() if other != member
         )
-        lines = [
-            f"Discord の「{channel_name}」で、{reason}",
-            "",
-            "発言の本文は、このメッセージに写していません。先に読んでください。",
-            f"  discord/read --as {member} --channel {channel_name}",
-            "",
-            "返事が要るときだけ、発言してください。",
-            f"  discord/say --as {member} --channel {channel_name} --text-file <本文のファイル>",
-            "",
-            f"発言は 1 通 {self.settings['max_chars']} 字まで、1 つの話題で 1 人 5 回までです。",
-            "返事が要らなければ、発言しなくてかまいません。",
-        ]
         if mentions:
             lines.append(
                 "ほかのメンバーに答えてほしいときだけ、本文にメンションを書いて名指ししてください"
@@ -460,11 +563,11 @@ def watch(args, settings, channels, stop):
 
     if args.once:
         if not listener.poll():
-            raise common.DiscordError("読めないチャンネルがありました。")
+            raise common.DiscordError("読めないチャンネルかスレッドがありました。")
         return
 
     print(
-        f"見張りを始めます（{'、'.join(channels)}。{settings['interval']:g} 秒おき。"
+        f"見張りを始めます（{'、'.join(channels)} と、その下のスレッド。{settings['interval']:g} 秒おき。"
         "止めるときは Ctrl-C）。",
         file=sys.stderr,
     )

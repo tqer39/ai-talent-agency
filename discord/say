@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""指定したメンバーのボットとして、チャンネルに 1 通投稿する。"""
+"""指定したメンバーのボットとして 1 通投稿する。
+
+スレッドで会話するチャンネル（設定の thread_channels。既定は「会議室」）では、次のどれかを選ぶ。
+  --new-thread <スレッド名>   新しい話題を始める（直下に 1 通投稿し、その発言からスレッドを作る）
+  --reply-to <メッセージ ID>  直下の発言に答える（その発言のスレッドの中に投稿する。無ければ作る）
+  --thread <名前か ID>        スレッドの中に発言する
+"""
 
 import argparse
 import contextlib
@@ -73,8 +79,129 @@ def member_lock(member):
         os.close(descriptor)
 
 
-def count_recent_posts(client, channel, user_id, since):
-    """since 以降にこのボットがチャンネルへ投稿した数を、履歴から数える。"""
+def check_thread_name(name):
+    if name is not None and not 1 <= len(name.strip()) <= common.THREAD_NAME_MAX_LENGTH:
+        raise common.DiscordError(
+            f"スレッド名は 1〜{common.THREAD_NAME_MAX_LENGTH} 文字にしてください。投稿しませんでした。"
+        )
+
+
+def check_mode(args, config):
+    """オプションの組み合わせを確かめる。決まりに合わない使い方は、Discord に送る前に断る。"""
+    if args.thread_name is not None and args.reply_to is None:
+        raise common.DiscordError("--thread-name は --reply-to と一緒に使います。")
+    if args.reply_to is not None and not common.is_id(args.reply_to):
+        raise common.DiscordError("--reply-to には、答える発言のメッセージ ID（数字）を書いてください。")
+    check_thread_name(args.new_thread)
+    check_thread_name(args.thread_name)
+    in_thread = args.new_thread is not None or args.reply_to is not None or args.thread is not None
+    if not in_thread and args.channel in common.thread_channels(config):
+        raise common.DiscordError(
+            f"「{args.channel}」では、スレッドの中で会話します。直下には投稿しませんでした。"
+            "新しい話題を始めるなら --new-thread <スレッド名>、"
+            "直下の発言に答えるなら --reply-to <メッセージ ID>、"
+            "スレッドの中に発言するなら --thread <名前か ID> を付けてください。"
+        )
+
+
+def count_recent_in_channel_and_threads(client, channel, user_id, since):
+    """チャンネルの直下と、その下のすべてのスレッドを合わせて数える。
+
+    スレッドごとに数えると、スレッドを増やせば上限をすり抜けられる。
+    """
+    count = count_recent_posts(client, channel, user_id, since)
+    # since より前にアーカイブされたスレッドには、since 以降の発言が無い（発言するとアーカイブが解ける）。
+    for thread in client.threads(channel, archived_since=since):
+        # 最後の発言が since より前のスレッドは、読まなくても 0 通と分かる。
+        if common.last_activity(thread) >= since:
+            count += count_recent_posts(client, thread["id"], user_id, since, may_be_empty=True)
+    return count
+
+
+def find_source(client, channel, channel_name, message_id):
+    """答える先の発言（チャンネルの直下にあるもの）を取る。"""
+    try:
+        with common.needs("発言を読む", "チャンネルを見る", "メッセージ履歴を読む"):
+            source = client.request("GET", f"/channels/{channel}/messages/{message_id}")
+    except common.DiscordError as error:
+        if error.status != 404:
+            raise
+        raise common.DiscordError(
+            f"「{channel_name}」の直下に、ID {message_id} の発言はありません。投稿しませんでした。"
+            "スレッドの中の発言に答えるときは、--thread でそのスレッドを指定してください。"
+        ) from None
+    if not isinstance(source, dict):
+        raise common.DiscordError("答える先の発言を読めませんでした。投稿しませんでした。")
+    return source
+
+
+def default_thread_name(source):
+    """--thread-name を省いたときのスレッド名。発言の本文からは作らない。
+
+    スレッド名は受信係が Orca のメッセージに書く。本文から作ると、本文が Orca に写ってしまう。
+    """
+    return f"{common.format_time(common.sent_at(source))} の発言"
+
+
+def start_thread(client, channel, message_id, name):
+    with common.needs("スレッドを作る", "公開スレッドの作成"):
+        thread = client.request(
+            "POST", f"/channels/{channel}/messages/{message_id}/threads", payload={"name": name}
+        )
+    if not isinstance(thread, dict) or not common.is_id(thread.get("id")):
+        raise common.DiscordError("スレッドを作れたかどうか、Discord の応答から分かりませんでした。")
+    return thread
+
+
+def thread_of(client, channel, source, name):
+    """答える先の発言のスレッドを返す。まだ無ければ、その発言から作る。(スレッド, 作ったか) を返す。"""
+    if isinstance(source.get("thread"), dict) and common.is_id(source["thread"].get("id")):
+        return source["thread"], False
+    try:
+        return start_thread(client, channel, source["id"], name or default_thread_name(source)), True
+    except common.DiscordError as error:
+        if error.code != common.THREAD_ALREADY_EXISTS:
+            raise
+        # 発言を取ってからここまでの間に、ほかの誰かがスレッドを作った。スレッドの ID は発言の ID と同じ。
+        return client.find_thread(channel, source["id"]), False
+
+
+def post(client, target, text, in_thread=False):
+    action, permission = (
+        ("スレッドに投稿する", "スレッドでメッセージを送信") if in_thread else ("投稿する", "メッセージを送信")
+    )
+    with common.needs(action, permission):
+        return client.request(
+            "POST",
+            f"/channels/{target}/messages",
+            payload={"content": text, "allowed_mentions": ALLOWED_MENTIONS},
+        )
+
+
+def post_new_topic(client, channel, channel_name, text, name):
+    """直下に最初の 1 通を投稿し、その発言からスレッドを作る。"""
+    message = post(client, channel, text)
+    try:
+        return message, start_thread(client, channel, message["id"], name)
+    except common.DiscordError as error:
+        # スレッドを作れないまま残すと、直下にスレッドのない発言が並ぶ。投稿を取り消す。
+        try:
+            client.request("DELETE", f"/channels/{channel}/messages/{message['id']}")
+            rest = "最初の 1 通の投稿は取り消しました。"
+        except common.DiscordError:
+            rest = (
+                f"最初の 1 通（メッセージ ID {message['id']}）は取り消せず、「{channel_name}」の直下に残っています。"
+                f"スレッドを作れるようになったら、--reply-to {message['id']} で続けてください。"
+            )
+        raise common.DiscordError(f"{error} {rest}", error.status, error.code) from None
+
+
+def thread_label(thread):
+    return f"スレッド「{common.visible(str(thread.get('name', '')))}」（スレッド ID {common.visible(str(thread['id']))}）"
+
+
+def count_recent_posts(client, channel, user_id, since, may_be_empty=False):
+    """since 以降にこのボットがチャンネル（かスレッド）へ投稿した数を、履歴から数える。"""
     count = 0
     before = None
     while True:
@@ -83,7 +210,7 @@ def count_recent_posts(client, channel, user_id, since):
             raise common.DiscordError("履歴を読めませんでした。投稿しませんでした。")
         # 履歴を読む権限がないと、Discord はエラーではなく空の一覧を返す。
         # 空のチャンネルと区別できないので、数えられないものとして投稿をやめる。
-        if before is None and not messages:
+        if before is None and not messages and not may_be_empty:
             raise common.DiscordError(
                 "チャンネルの履歴が 1 通も返らず、発言数の上限を確かめられません。投稿しませんでした。"
                 "ボットに「メッセージ履歴を読む」権限があるかを確かめてください。"
@@ -92,7 +219,11 @@ def count_recent_posts(client, channel, user_id, since):
         for message in messages:
             if common.sent_at(message) < since:
                 return count
-            if message.get("author", {}).get("id") == user_id:
+            # スレッドの先頭に Discord が置く印（元の発言への参照）は、発言に数えない。
+            if (
+                message.get("author", {}).get("id") == user_id
+                and message.get("type") != common.THREAD_STARTER_MESSAGE
+            ):
                 count += 1
         if len(messages) < common.MAX_PAGE_SIZE:
             return count
@@ -106,31 +237,55 @@ def run(args):
     channel = common.channel_id(config, args.channel)
     limit = say_limit(config)
     check_length(text, common.say_max_chars(config))
+    check_mode(args, config)
     client = common.Client(common.get_token(args.member))
 
     with member_lock(args.member):
         user_id = client.request("GET", "/users/@me")["id"]
+        # 投稿先は、数える前に確かめる。見つからなければ、何も投稿しない。
+        thread = client.find_thread(channel, args.thread) if args.thread is not None else None
+        source = (
+            find_source(client, channel, args.channel, args.reply_to) if args.reply_to is not None else None
+        )
+
         since = datetime.now(timezone.utc) - SAY_LIMIT_WINDOW
-        count = count_recent_posts(client, channel, user_id, since)
+        count = count_recent_in_channel_and_threads(client, channel, user_id, since)
         if count >= limit:
             minutes = int(SAY_LIMIT_WINDOW.total_seconds() // 60)
             raise common.DiscordError(
-                f"発言数の上限です。「{args.member}」は「{args.channel}」で"
+                f"発言数の上限です。「{args.member}」は「{args.channel}」とそのスレッドで"
                 f"直近 {minutes} 分に {count} 通発言しています（上限 {limit} 通）。投稿しませんでした。"
             )
 
-        message = client.request(
-            "POST",
-            f"/channels/{channel}/messages",
-            payload={"content": text, "allowed_mentions": ALLOWED_MENTIONS},
-        )
-    print(f"投稿しました: {args.channel}（メッセージ ID {common.visible(str(message['id']))}）")
+        created = False
+        if args.new_thread is not None:
+            message, thread = post_new_topic(client, channel, args.channel, text, args.new_thread.strip())
+            created = True
+        else:
+            if source is not None:
+                name = args.thread_name.strip() if args.thread_name is not None else None
+                thread, created = thread_of(client, channel, source, name)
+            message = post(client, thread["id"] if thread else channel, text, in_thread=thread is not None)
+
+    if created:
+        print(f"スレッドを作りました: {args.channel} の{thread_label(thread)}")
+    where = f"{args.channel} の{thread_label(thread)}" if thread and args.new_thread is None else args.channel
+    print(f"投稿しました: {where}（メッセージ ID {common.visible(str(message['id']))}）")
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--as", dest="member", required=True, help="members/ のファイル名（例: president）")
     parser.add_argument("--channel", required=True, help="設定ファイルにあるチャンネル名（例: 会議室）")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--new-thread", metavar="スレッド名", help="新しい話題を始める。話題が分かる短い名前を付ける")
+    target.add_argument("--reply-to", metavar="メッセージ ID", help="チャンネルの直下の発言に、その発言のスレッドの中で答える")
+    target.add_argument("--thread", metavar="名前か ID", help="スレッドの中に発言する。数字だけなら ID として扱う")
+    parser.add_argument(
+        "--thread-name",
+        metavar="スレッド名",
+        help="--reply-to で新しくスレッドができるときの名前。省くと「日時 の発言」",
+    )
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--text", help="本文")
     source.add_argument("--text-file", help="本文を書いたファイル")

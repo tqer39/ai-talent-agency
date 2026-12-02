@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -25,6 +26,9 @@ HERE = Path(__file__).resolve().parent
 TOKEN = "test-token-not-real"
 BOT_ID = "111"
 CHANNEL_ID = "999"
+GUILD_ID = "700"
+# 設定に thread_channels が無いときの、本来の既定。テストでは空にして、直下への投稿も確かめる。
+REAL_DEFAULT_THREAD_CHANNELS = common.DEFAULT_THREAD_CHANNELS
 
 
 def load_script(name):
@@ -53,33 +57,144 @@ def message(message_id, author_id, name, content, minutes_ago):
     }
 
 
-class FakeDiscord:
-    """http_send の代わり。履歴を持ち、受けたリクエストを記録する。"""
+def snowflake(minutes_ago):
+    """その時刻に作られた Discord の ID。スレッドの「最後の発言」の時刻は、ID から読まれる。"""
+    moment = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return str((int(moment.timestamp() * 1000) - common.DISCORD_EPOCH_MS) << 22)
 
-    def __init__(self, history=None, queued=(), delay=0):
+
+def thread(thread_id, name, parent=CHANNEL_ID, archived=False, last=None, archived_minutes_ago=0, kind=None):
+    """Discord の返すスレッドの形。last は最後の発言の ID。"""
+    moment = datetime.now(timezone.utc) - timedelta(minutes=archived_minutes_ago)
+    return {
+        "id": str(thread_id),
+        "type": common.PUBLIC_THREAD if kind is None else kind,
+        "name": name,
+        "parent_id": parent,
+        "last_message_id": last,
+        "thread_metadata": {"archived": archived, "archive_timestamp": moment.isoformat()},
+    }
+
+
+def error(status, code, text):
+    return response(status, {"message": text, "code": code})
+
+
+class FakeDiscord:
+    """http_send の代わり。直下の履歴とスレッドを持ち、受けたリクエストを記録する。"""
+
+    def __init__(self, history=None, queued=(), delay=0, threads=(), archived=()):
         if history is None:
             history = [message(1, "222", "プロデューサー", "やあ", minutes_ago=5)]
-        self.history = list(history)  # 新しい順
+        self.history = list(history)  # チャンネルの直下の発言。新しい順
+        self.threads = list(threads)  # 進行中のスレッド
+        self.archived = list(archived)  # アーカイブ済みのスレッド。アーカイブの新しい順
+        self.thread_history = {}  # スレッド ID → 中の発言。新しい順
+        self.archived_page_size = 100
+        self.failures = {}  # 操作の名前 → 代わりに返す応答（権限の不足など）
         self.queued = list(queued)  # 先に返す応答（429 など）
         self.delay = delay  # 履歴を返すまでの遅れ（同時実行の再現用）
+        self.next_id = 5000
         self.calls = []
 
     def __call__(self, method, url, headers, body):
         self.calls.append((method, url, headers, body))
         if self.queued:
             return self.queued.pop(0)
-        if url.endswith("/users/@me"):
-            return response(200, {"id": BOT_ID})
-        if method == "POST":
-            self.history.insert(0, message(5000, BOT_ID, "社長", "投稿", minutes_ago=0))
-            return response(200, {"id": "5000"})
-        history = list(self.history)
+        parts = urllib.parse.urlsplit(url)
+        path = parts.path.removeprefix("/api/v10").strip("/").split("/")
+        query = dict(urllib.parse.parse_qsl(parts.query))
+        operation = self.operation(method, path)
+        if operation in self.failures:
+            return self.failures[operation]
+        return getattr(self, operation)(path, query, json.loads(body) if body else None)
+
+    @staticmethod
+    def operation(method, path):
+        if path == ["users", "@me"]:
+            return "me"
+        if path[0] == "guilds":
+            return "list_active"
+        if path[-3:] == ["threads", "archived", "public"]:
+            return "list_archived"
+        if len(path) == 2:
+            return "get_channel"
+        if len(path) == 3:
+            return "post" if method == "POST" else "messages"
+        if len(path) == 4:
+            return "delete" if method == "DELETE" else "get_message"
+        return "start_thread"
+
+    def find_thread(self, thread_id):
+        return next((item for item in self.threads + self.archived if item["id"] == thread_id), None)
+
+    def me(self, path, query, payload):
+        return response(200, {"id": BOT_ID})
+
+    def list_active(self, path, query, payload):
+        # サーバーのすべてのスレッドが返る。非公開スレッドや、ほかのチャンネルのものも混ざる。
+        return response(200, {"threads": list(self.threads), "members": []})
+
+    def list_archived(self, path, query, payload):
+        older = [
+            item
+            for item in self.archived
+            if "before" not in query or item["thread_metadata"]["archive_timestamp"] < query["before"]
+        ]
+        page = older[: self.archived_page_size]
+        return response(200, {"threads": page, "members": [], "has_more": len(older) > len(page)})
+
+    def get_channel(self, path, query, payload):
+        if path[1] == CHANNEL_ID:
+            return response(200, {"id": CHANNEL_ID, "type": 0, "guild_id": GUILD_ID})
+        found = self.find_thread(path[1])
+        return response(200, found) if found else error(404, 10003, "Unknown Channel")
+
+    def messages(self, path, query, payload):
+        history = list(self.history if path[1] == CHANNEL_ID else self.thread_history.get(path[1], []))
         if self.delay:
             threading.Event().wait(self.delay)
         return response(200, history)
 
+    def get_message(self, path, query, payload):
+        found = next((item for item in self.history if item["id"] == path[3]), None)
+        return response(200, found) if found and path[1] == CHANNEL_ID else error(404, 10008, "Unknown Message")
+
+    def post(self, path, query, payload):
+        self.next_id += 1
+        posted = message(self.next_id, BOT_ID, "社長", payload["content"], minutes_ago=0)
+        if path[1] == CHANNEL_ID:
+            self.history.insert(0, posted)
+        elif self.find_thread(path[1]):
+            self.thread_history.setdefault(path[1], []).insert(0, posted)
+            self.find_thread(path[1])["last_message_id"] = snowflake(0)
+        else:
+            return error(404, 10003, "Unknown Channel")
+        return response(200, {"id": posted["id"]})
+
+    def start_thread(self, path, query, payload):
+        if self.find_thread(path[3]):
+            return error(400, common.THREAD_ALREADY_EXISTS, "A thread has already been created for this message")
+        created = thread(path[3], payload["name"], parent=path[1])
+        self.threads.append(created)
+        return response(201, created)
+
+    def delete(self, path, query, payload):
+        self.history = [item for item in self.history if item["id"] != path[3]]
+        return 204, {}, b""
+
     def posts(self):
-        return [json.loads(body) for method, _, _, body in self.calls if method == "POST"]
+        """投稿した発言の本文（スレッドを作るリクエストは入れない）。"""
+        return [
+            json.loads(body)
+            for method, url, _, body in self.calls
+            if method == "POST" and url.endswith("/messages")
+        ]
+
+    def requests(self, method, suffix):
+        """その操作を送った先（クエリを除いた URL）。"""
+        urls = [url.split("?")[0] for called, url, _, _ in self.calls if called == method]
+        return [url for url in urls if url.endswith(suffix)]
 
 
 class DiscordTestCase(unittest.TestCase):
@@ -93,6 +208,7 @@ class DiscordTestCase(unittest.TestCase):
         self.keychain = subprocess.CompletedProcess([], 0, stdout=TOKEN + "\n", stderr="")
         for target, attribute, replacement in (
             (common, "CONFIG_PATH", self.config_path),
+            (common, "DEFAULT_THREAD_CHANNELS", ()),
             (say, "LOCK_DIR", Path(directory.name)),
             (common.time, "sleep", self.sleeps.append),
             (common.subprocess, "run", lambda *args, **kwargs: self.keychain),
@@ -252,7 +368,7 @@ class SayTest(DiscordTestCase):
 
         self.assertNotEqual(code, 0)
         self.assertIn("101 通発言", stderr)
-        self.assertIn("before=99", discord.calls[-1][1])
+        self.assertTrue(any("before=99" in url for _, url, _, _ in discord.calls))
 
     def test_fails_when_token_is_not_in_keychain(self):
         self.keychain = subprocess.CompletedProcess([], 44, stdout="", stderr="not found")
@@ -320,6 +436,415 @@ class SayTest(DiscordTestCase):
 
         self.assertEqual(len(discord.posts()), 1)
         self.assertEqual(sorted(codes), [0, 1])
+
+
+class ThreadSayTest(DiscordTestCase):
+    """スレッドで会話するチャンネルでの say。"""
+
+    BASE = ["--as", "president", "--channel", "会議室", "--text", "こんにちは"]
+
+    def setUp(self):
+        super().setUp()
+        self.write_config({"channels": {"会議室": CHANNEL_ID}, "thread_channels": ["会議室"]})
+
+    def say(self, discord, *options, expect=0):
+        code, stdout, stderr = self.run_command(say, self.BASE + list(options), discord)
+        self.assertEqual(code != 0, expect != 0, stderr)
+        return stdout, stderr
+
+    def test_default_thread_channel_is_the_meeting_room(self):
+        self.assertEqual(REAL_DEFAULT_THREAD_CHANNELS, ("会議室",))
+
+    def test_refuses_to_post_directly_under_a_thread_channel(self):
+        discord = FakeDiscord()
+        _, stderr = self.say(discord, expect=1)
+
+        self.assertIn("スレッドの中で会話します", stderr)
+        for option in ("--new-thread", "--reply-to", "--thread"):
+            self.assertIn(option, stderr)
+        self.assertEqual(discord.calls, [])
+
+    def test_channels_outside_thread_channels_accept_direct_posts(self):
+        self.write_config({"channels": {"会議室": CHANNEL_ID}, "thread_channels": []})
+        discord = FakeDiscord()
+        self.say(discord)
+
+        self.assertEqual(len(discord.posts()), 1)
+
+    def test_rejects_invalid_thread_channels_in_config(self):
+        for value in ("会議室", [1], {"会議室": True}):
+            with self.subTest(value=value):
+                self.write_config({"channels": {"会議室": CHANNEL_ID}, "thread_channels": value})
+                discord = FakeDiscord()
+                _, stderr = self.say(discord, expect=1)
+                self.assertIn("thread_channels", stderr)
+                self.assertEqual(discord.calls, [])
+
+    def test_new_thread_posts_first_message_then_starts_thread_from_it(self):
+        discord = FakeDiscord()
+        stdout, _ = self.say(discord, "--new-thread", "デビュー曲の方向")
+
+        writes = [(method, url) for method, url, _, _ in discord.calls if method != "GET"]
+        self.assertEqual(
+            writes,
+            [
+                ("POST", f"{common.API_BASE}/channels/{CHANNEL_ID}/messages"),
+                ("POST", f"{common.API_BASE}/channels/{CHANNEL_ID}/messages/5001/threads"),
+            ],
+        )
+        self.assertEqual(json.loads(discord.calls[-1][3]), {"name": "デビュー曲の方向"})
+        self.assertEqual(discord.posts()[0]["allowed_mentions"], {"parse": ["users"]})
+        self.assertIn("スレッドを作りました: 会議室 のスレッド「デビュー曲の方向」（スレッド ID 5001）", stdout)
+        self.assertIn("投稿しました: 会議室（メッセージ ID 5001）", stdout)
+
+    def test_new_thread_takes_back_first_message_when_thread_cannot_be_started(self):
+        discord = FakeDiscord()
+        discord.failures["start_thread"] = error(403, 50013, "Missing Permissions")
+        stdout, stderr = self.say(discord, "--new-thread", "話題", expect=1)
+
+        self.assertIn("スレッドを作る権限が足りません", stderr)
+        self.assertIn("「公開スレッドの作成」", stderr)
+        self.assertIn("取り消しました", stderr)
+        self.assertEqual(len(discord.requests("DELETE", "/messages/5001")), 1)
+        self.assertEqual([item["id"] for item in discord.history], ["1"])
+        self.assertEqual(stdout, "")
+
+    def test_new_thread_tells_when_first_message_could_not_be_taken_back(self):
+        discord = FakeDiscord()
+        discord.failures["start_thread"] = error(403, 50013, "Missing Permissions")
+        discord.failures["delete"] = error(500, 0, "Internal Server Error")
+        _, stderr = self.say(discord, "--new-thread", "話題", expect=1)
+
+        self.assertIn("メッセージ ID 5001", stderr)
+        self.assertIn("直下に残っています", stderr)
+        self.assertIn("--reply-to 5001", stderr)
+
+    def test_thread_by_id_posts_inside_the_thread(self):
+        discord = FakeDiscord(threads=[thread(4000, "デビュー曲の方向")])
+        stdout, _ = self.say(discord, "--thread", "4000")
+
+        self.assertEqual(discord.requests("POST", "/messages"), [f"{common.API_BASE}/channels/4000/messages"])
+        self.assertEqual(discord.posts()[0], {"content": "こんにちは", "allowed_mentions": {"parse": ["users"]}})
+        self.assertIn("投稿しました: 会議室 のスレッド「デビュー曲の方向」（スレッド ID 4000）（メッセージ ID 5001）", stdout)
+
+    def test_thread_by_name_finds_active_and_archived_threads(self):
+        for name, thread_id in (("進行中の話題", "4000"), ("終わった話題", "4001")):
+            with self.subTest(name=name):
+                discord = FakeDiscord(
+                    threads=[thread(4000, "進行中の話題"), thread(4002, "進行中の話題", parent="555")],
+                    archived=[thread(4001, "終わった話題", archived=True, archived_minutes_ago=600)],
+                )
+                self.say(discord, "--thread", name)
+                self.assertEqual(
+                    discord.requests("POST", "/messages"), [f"{common.API_BASE}/channels/{thread_id}/messages"]
+                )
+
+    def test_thread_by_name_reads_all_pages_of_archived_threads(self):
+        discord = FakeDiscord(
+            archived=[
+                thread(4000 + index, f"話題 {index}", archived=True, archived_minutes_ago=100 * (index + 1))
+                for index in range(3)
+            ]
+        )
+        discord.archived_page_size = 1
+        self.say(discord, "--thread", "話題 2")
+
+        self.assertEqual(discord.requests("POST", "/messages"), [f"{common.API_BASE}/channels/4002/messages"])
+
+    def test_same_name_threads_are_listed_without_posting(self):
+        discord = FakeDiscord(
+            threads=[thread(4000, "新曲", last=snowflake(3))],
+            archived=[thread(4001, "新曲", archived=True, archived_minutes_ago=600)],
+        )
+        _, stderr = self.say(discord, "--thread", "新曲", expect=1)
+
+        self.assertIn("「新曲」という名前のスレッドが 2 つあります", stderr)
+        self.assertIn("ID 4000（進行中", stderr)
+        self.assertIn("ID 4001（アーカイブ済み", stderr)
+        self.assertEqual(discord.posts(), [])
+
+    def test_unknown_or_foreign_threads_are_refused_without_posting(self):
+        cases = (
+            ("無い名前", "という名前のスレッドはありません"),
+            ("4999", "ID 4999 のスレッドはありません"),
+            ("4002", "このチャンネルのスレッドではありません"),  # ほかのチャンネルのスレッド
+            ("4003", "このチャンネルのスレッドではありません"),  # 非公開スレッド
+            (CHANNEL_ID, "このチャンネルのスレッドではありません"),  # チャンネルそのもの
+            ("非公開", "という名前のスレッドはありません"),
+        )
+        for spec, expected in cases:
+            with self.subTest(spec=spec):
+                discord = FakeDiscord(
+                    threads=[thread(4002, "よその話題", parent="555"), thread(4003, "非公開", kind=12)]
+                )
+                _, stderr = self.say(discord, "--thread", spec, expect=1)
+                self.assertIn(expected, stderr)
+                self.assertEqual(discord.posts(), [])
+
+    def test_reply_to_starts_thread_from_the_message_and_posts_inside(self):
+        source = message(3000, "900", "オーナー", "ひみつの本文", minutes_ago=2)
+        discord = FakeDiscord(history=[source])
+        stdout, _ = self.say(discord, "--reply-to", "3000", "--thread-name", "新曲の相談")
+
+        writes = [(method, url) for method, url, _, _ in discord.calls if method != "GET"]
+        self.assertEqual(
+            writes,
+            [
+                ("POST", f"{common.API_BASE}/channels/{CHANNEL_ID}/messages/3000/threads"),
+                ("POST", f"{common.API_BASE}/channels/3000/messages"),
+            ],
+        )
+        self.assertEqual(json.loads(discord.calls[-2][3]), {"name": "新曲の相談"})
+        self.assertIn("スレッドを作りました: 会議室 のスレッド「新曲の相談」（スレッド ID 3000）", stdout)
+        self.assertIn("投稿しました: 会議室 のスレッド「新曲の相談」", stdout)
+        # チャンネルの直下には、答えを投稿しない。
+        self.assertEqual([item["id"] for item in discord.history], ["3000"])
+
+    def test_reply_to_default_thread_name_does_not_copy_the_message_text(self):
+        source = message(3000, "900", "オーナー", "ひみつの本文", minutes_ago=2)
+        source["timestamp"] = "2026-12-03T12:05:00+00:00"
+        discord = FakeDiscord(history=[source])
+        self.say(discord, "--reply-to", "3000")
+
+        self.assertEqual(json.loads(discord.calls[-2][3]), {"name": "2026-12-03 21:05 の発言"})
+
+    def test_reply_to_posts_into_the_existing_thread_of_the_message(self):
+        source = message(3000, "900", "オーナー", "本文", minutes_ago=2)
+        source["thread"] = thread(3000, "すでにある話題")
+        discord = FakeDiscord(history=[source], threads=[source["thread"]])
+        stdout, _ = self.say(discord, "--reply-to", "3000", "--thread-name", "使われない名前")
+
+        self.assertEqual(discord.requests("POST", "/threads"), [])
+        self.assertEqual(discord.requests("POST", "/messages"), [f"{common.API_BASE}/channels/3000/messages"])
+        self.assertNotIn("スレッドを作りました", stdout)
+        self.assertIn("スレッド「すでにある話題」", stdout)
+
+    def test_reply_to_uses_thread_started_by_someone_else_in_the_meantime(self):
+        # 発言には thread が付いていないが、作ろうとしたら「すでにある」と断られる場合。
+        source = message(3000, "900", "オーナー", "本文", minutes_ago=2)
+        discord = FakeDiscord(history=[source], threads=[thread(3000, "先に作られた話題")])
+        stdout, _ = self.say(discord, "--reply-to", "3000")
+
+        self.assertEqual(discord.requests("POST", "/messages"), [f"{common.API_BASE}/channels/3000/messages"])
+        self.assertIn("スレッド「先に作られた話題」", stdout)
+
+    def test_reply_to_unknown_message_is_refused_without_posting(self):
+        discord = FakeDiscord()
+        _, stderr = self.say(discord, "--reply-to", "3999", expect=1)
+
+        self.assertIn("直下に、ID 3999 の発言はありません", stderr)
+        self.assertEqual(discord.requests("POST", "/threads") + discord.posts(), [])
+
+    def test_rejects_bad_option_combinations_before_sending(self):
+        cases = (
+            (["--thread", "4000", "--thread-name", "名前"], "--reply-to と一緒に"),
+            (["--new-thread", " "], "スレッド名は 1〜100 文字"),
+            (["--new-thread", "あ" * 101], "スレッド名は 1〜100 文字"),
+            (["--reply-to", "3000", "--thread-name", "あ" * 101], "スレッド名は 1〜100 文字"),
+            (["--reply-to", "名前"], "メッセージ ID（数字）"),
+        )
+        for options, expected in cases:
+            with self.subTest(options=options):
+                discord = FakeDiscord()
+                _, stderr = self.say(discord, *options, expect=1)
+                self.assertIn(expected, stderr)
+                self.assertEqual(discord.calls, [])
+
+    def test_targets_are_mutually_exclusive(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            say.main(self.BASE + ["--new-thread", "話題", "--thread", "4000"])
+
+    def test_max_chars_applies_inside_threads(self):
+        discord = FakeDiscord(threads=[thread(4000, "話題")])
+        argv = ["--as", "president", "--channel", "会議室", "--thread", "4000", "--text", "あ" * 301]
+        code, _, stderr = self.run_command(say, argv, discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("301 文字", stderr)
+        self.assertEqual(discord.calls, [])
+
+    def own_posts(self, count, minutes_ago=1):
+        return [message(snowflake(minutes_ago), BOT_ID, "社長", "発言", minutes_ago) for _ in range(count)]
+
+    def test_say_limit_counts_channel_and_all_its_threads_together(self):
+        # 直下に 4 通、進行中のスレッドに 3 通、さっきアーカイブされたスレッドに 3 通で、合わせて 10 通。
+        for options in (["--thread", "4002"], ["--new-thread", "次の話題"], ["--reply-to", "1"]):
+            with self.subTest(options=options):
+                discord = FakeDiscord(
+                    history=self.own_posts(4) + [message(1, "900", "オーナー", "本文", minutes_ago=3)],
+                    threads=[thread(4000, "話題 A", last=snowflake(1)), thread(4002, "話題 C", last=snowflake(40))],
+                    archived=[thread(4001, "話題 B", archived=True, last=snowflake(5), archived_minutes_ago=2)],
+                )
+                discord.thread_history = {"4000": self.own_posts(3), "4001": self.own_posts(3, minutes_ago=5)}
+                _, stderr = self.say(discord, *options, expect=1)
+
+                self.assertIn("「会議室」とそのスレッドで直近 30 分に 10 通発言しています（上限 10 通）", stderr)
+                self.assertEqual(discord.requests("POST", "/threads") + discord.posts(), [])
+
+    def test_say_limit_allows_ninth_post_across_threads(self):
+        discord = FakeDiscord(
+            history=self.own_posts(4) + [message(1, "900", "オーナー", "本文", minutes_ago=3)],
+            threads=[thread(4000, "話題 A", last=snowflake(1)), thread(4002, "話題 C", last=snowflake(1))],
+        )
+        discord.thread_history = {"4000": self.own_posts(3), "4002": self.own_posts(2)}
+        self.say(discord, "--thread", "4002")
+
+        self.assertEqual(len(discord.posts()), 1)
+
+    def test_say_limit_does_not_read_threads_without_recent_posts(self):
+        discord = FakeDiscord(
+            threads=[thread(4000, "古い話題", last=snowflake(45)), thread(4001, "発言のない話題")],
+            archived=[
+                thread(4002, "少し前にアーカイブ", archived=True, last=snowflake(50), archived_minutes_ago=10),
+                thread(4003, "ずっと前にアーカイブ", archived=True, last=snowflake(900), archived_minutes_ago=800),
+            ],
+        )
+        discord.archived_page_size = 1
+        self.say(discord, "--thread", "4000")
+
+        # 履歴を読むのは直下だけ。アーカイブの一覧も、30 分より前のものが出たところでやめる。
+        self.assertEqual(discord.requests("GET", "/messages"), [f"{common.API_BASE}/channels/{CHANNEL_ID}/messages"])
+        self.assertEqual(len(discord.requests("GET", "/threads/archived/public")), 2)
+
+    def test_say_limit_ignores_thread_starter_marks_and_other_members(self):
+        self.write_config({"channels": {"会議室": CHANNEL_ID}, "thread_channels": ["会議室"], "say_limit": 2})
+        mark = message(snowflake(1), BOT_ID, "社長", "", minutes_ago=1)
+        mark["type"] = common.THREAD_STARTER_MESSAGE
+        other = message(snowflake(1), "222", "プロデューサー", "発言", minutes_ago=1)
+        discord = FakeDiscord(threads=[thread(4000, "話題", last=snowflake(1))])
+        discord.thread_history = {"4000": [other, mark] + self.own_posts(1)}
+        self.say(discord, "--thread", "4000")
+
+        self.assertEqual(len(discord.posts()), 1)
+
+    def test_empty_thread_does_not_block_the_first_post_in_it(self):
+        discord = FakeDiscord(threads=[thread(4000, "話題", last=snowflake(1))])
+        self.say(discord, "--thread", "4000")
+
+        self.assertEqual(len(discord.posts()), 1)
+
+    def test_missing_permission_to_post_in_threads_is_named(self):
+        discord = FakeDiscord(threads=[thread(4000, "話題")])
+        discord.failures["post"] = error(403, 50013, "Missing Permissions")
+        _, stderr = self.say(discord, "--thread", "4000", expect=1)
+
+        self.assertIn("スレッドに投稿する権限が足りません", stderr)
+        self.assertIn("「スレッドでメッセージを送信」", stderr)
+        self.assertIn("HTTP 403 Missing Permissions", stderr)
+
+    def test_missing_permission_to_post_in_channel_is_named(self):
+        discord = FakeDiscord()
+        discord.failures["post"] = error(403, 50013, "Missing Permissions")
+        _, stderr = self.say(discord, "--new-thread", "話題", expect=1)
+
+        self.assertIn("「メッセージを送信」", stderr)
+        self.assertEqual(discord.requests("POST", "/threads"), [])
+
+    def test_rate_limit_is_honored_when_starting_a_thread(self):
+        discord = FakeDiscord()
+        discord.failures["start_thread"] = response(429, {"retry_after": 900})
+        _, stderr = self.say(discord, "--new-thread", "話題", expect=1)
+
+        self.assertIn("rate limit", stderr)
+        self.assertEqual(self.sleeps, [])
+        # 長い待ちを求められたら、取り消しのリクエストも送らない。
+        self.assertEqual(discord.requests("DELETE", "/messages/5001"), [])
+        self.assertIn("直下に残っています", stderr)
+
+
+class ThreadReadTest(DiscordTestCase):
+    ARGV = ["--as", "producer", "--channel", "会議室"]
+
+    def test_lists_threads_with_id_name_last_post_time_and_status(self):
+        last = [snowflake(5), snowflake(90)]
+        discord = FakeDiscord(
+            threads=[
+                thread(4001, "進行中の話題", last=last[0]),
+                thread(4002, "よその話題", parent="555"),
+                thread(4003, "非公開", kind=12),
+            ],
+            archived=[thread(4000, "終わった\x1b[2J話題", archived=True, last=last[1], archived_minutes_ago=30)],
+        )
+        code, stdout, _ = self.run_command(read, self.ARGV + ["--threads"], discord)
+
+        self.assertEqual(code, 0)
+        times = [common.format_time(common.snowflake_time(value)) for value in last]
+        self.assertEqual(
+            stdout.splitlines(),
+            [
+                f"4001  最後の発言 {times[0]}  進行中  進行中の話題",
+                f"4000  最後の発言 {times[1]}  アーカイブ済み  終わった\\x1b[2J話題",
+            ],
+        )
+
+    def test_says_so_when_there_are_no_threads(self):
+        _, stdout, _ = self.run_command(read, self.ARGV + ["--threads"], FakeDiscord())
+
+        self.assertEqual(stdout, "スレッドはありません。\n")
+
+    def test_reads_a_thread_with_the_message_it_started_from(self):
+        mark = message(3001, BOT_ID, "社長", "", minutes_ago=4)
+        mark["type"] = common.THREAD_STARTER_MESSAGE
+        discord = FakeDiscord(
+            history=[message(3000, "900", "オーナー", "話題の提示", minutes_ago=5)],
+            threads=[thread(3000, "新曲の相談")],
+        )
+        discord.thread_history["3000"] = [
+            message(3003, "222", "プロデューサー", "二番目", minutes_ago=1),
+            message(3002, BOT_ID, "社長", "一番目", minutes_ago=2),
+            mark,
+        ]
+        for spec in ("3000", "新曲の相談"):
+            with self.subTest(spec=spec):
+                code, stdout, _ = self.run_command(read, self.ARGV + ["--thread", spec, "--limit", "50"], discord)
+
+                self.assertEqual(code, 0)
+                lines = stdout.splitlines()
+                self.assertEqual(lines[0], "スレッド ID 3000（進行中）: 新曲の相談")
+                self.assertTrue(lines[1].endswith(" オーナー: 話題の提示"))
+                self.assertTrue(lines[2].endswith(" 社長: 一番目"))
+                self.assertTrue(lines[3].endswith(" プロデューサー: 二番目"))
+                self.assertEqual(len(lines), 4)
+                self.assertIn(f"{common.API_BASE}/channels/3000/messages?limit=50", [url for _, url, _, _ in discord.calls])
+
+    def test_reads_a_thread_whose_first_message_is_gone(self):
+        discord = FakeDiscord(threads=[thread(3000, "新曲の相談")])
+        discord.thread_history["3000"] = [message(3002, BOT_ID, "社長", "一番目", minutes_ago=2)]
+        code, stdout, _ = self.run_command(read, self.ARGV + ["--thread", "3000"], discord)
+
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout.splitlines()[1], "（スレッドの元になった発言はありません）")
+        self.assertTrue(stdout.splitlines()[2].endswith(" 社長: 一番目"))
+
+    def test_same_name_threads_are_listed_instead_of_guessing(self):
+        discord = FakeDiscord(threads=[thread(4000, "新曲"), thread(4001, "新曲")])
+        code, stdout, stderr = self.run_command(read, self.ARGV + ["--thread", "新曲"], discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertEqual(stdout, "")
+        self.assertIn("ID 4000", stderr)
+        self.assertIn("ID 4001", stderr)
+
+    def test_threads_and_thread_are_mutually_exclusive(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            read.main(self.ARGV + ["--threads", "--thread", "4000"])
+
+    def test_missing_permission_to_list_threads_is_named(self):
+        discord = FakeDiscord()
+        discord.failures["list_archived"] = error(403, 50001, "Missing Access")
+        code, _, stderr = self.run_command(read, self.ARGV + ["--threads"], discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("「メッセージ履歴を読む」", stderr)
+
+    def test_error_keeps_status_and_code_without_showing_the_token(self):
+        discord = FakeDiscord()
+        discord.failures["get_channel"] = error(403, 50001, f"Missing Access {TOKEN}")
+        with mock.patch.object(common, "http_send", discord), self.assertRaises(common.DiscordError) as caught:
+            common.Client(TOKEN).guild_of(CHANNEL_ID)
+
+        self.assertEqual((caught.exception.status, caught.exception.code), (403, 50001))
+        self.assertNotIn(TOKEN, str(caught.exception))
 
 
 class ReadTest(DiscordTestCase):

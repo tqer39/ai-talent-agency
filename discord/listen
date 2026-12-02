@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""Discord の新しい発言を見張り、宛先のメンバーを Orca で起こす常駐の受信係。
+
+起こすのは「自分宛ての発言」と「オーナーの発言」だけ。発言の本文は見ないし、どこにも写さない。
+"""
+
+import argparse
+import contextlib
+import fcntl
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import threading
+from datetime import datetime
+
+import discord_common as common
+
+DEFAULT_WATCHER = "president"
+# 名指しのないオーナーの発言を受けるメンバー（オーナーの決定）。
+OWNER_DEFAULT_MEMBER = "president"
+DEFAULT_INTERVAL_SECONDS = 10
+MIN_INTERVAL_SECONDS = 1
+DEFAULT_WAKE_LIMIT = 10
+DEFAULT_WAKE_WINDOW_MINUTES = 30
+ORCA_TIMEOUT_SECONDS = 60
+# Orca がターミナルとエージェントに渡す環境変数。どちらかがあれば、CLI は送り主を決められる。
+ORCA_SENDER_VARIABLES = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
+# 人やボットが書いた発言の種類（0: 通常、19: 返信）。参加の通知やピン留めなどでは起こさない。
+SPOKEN_MESSAGE_TYPES = (0, 19)
+STATE_DIR = common.CACHE_DIR
+STATE_NAME = "listen-state.json"
+LOCK_NAME = "listen.lock"
+OWNER = "オーナー"
+OTHER = "その他"
+
+
+def now():
+    """いまの時刻（日本時間）。テストではこの関数を差し替える。"""
+    return datetime.now(common.JST)
+
+
+def orca_send(bot, subject, body):
+    """Orca の CLI でボットに 1 通送る。テストではこの関数を差し替える。"""
+    command = [
+        os.environ.get("ORCA_CLI_COMMAND") or "orca",
+        "orchestration",
+        "send",
+        "--to",
+        f"bot:{bot}",
+        "--type",
+        "handoff",
+        "--subject",
+        subject,
+        "--body",
+        body,
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=False, timeout=ORCA_TIMEOUT_SECONDS
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise common.DiscordError(f"Orca の CLI を実行できません（{type(error).__name__}）。") from None
+    if result.returncode != 0:
+        lines = result.stderr.strip().splitlines()
+        detail = f": {lines[-1][:200]}" if lines else ""
+        raise common.DiscordError(f"Orca の CLI が終了コード {result.returncode} で失敗しました{detail}")
+
+
+def _number(value, minimum):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) and value >= minimum else None
+
+
+def load_settings(config):
+    """設定ファイルの listen を確かめて返す。"""
+    section = config.get("listen")
+    if not isinstance(section, dict):
+        raise common.DiscordError(
+            "設定ファイルに listen がありません。discord/config.example.json を見て足してください。"
+        )
+
+    watcher = section.get("watcher", DEFAULT_WATCHER)
+    common.check_member(watcher)
+
+    interval = _number(section.get("interval_seconds", DEFAULT_INTERVAL_SECONDS), MIN_INTERVAL_SECONDS)
+    if interval is None:
+        raise common.DiscordError(
+            f"設定ファイルの listen.interval_seconds は {MIN_INTERVAL_SECONDS} 以上の数にしてください。"
+        )
+
+    owner = section.get("owner_user_id")
+    if not isinstance(owner, str) or not owner.isdecimal():
+        raise common.DiscordError(
+            "設定ファイルの listen.owner_user_id に、オーナーの Discord のユーザー ID を文字列で書いてください。"
+        )
+
+    bots = section.get("orca_bots")
+    if not isinstance(bots, dict) or not all(isinstance(bot, str) and bot for bot in bots.values()):
+        raise common.DiscordError(
+            "設定ファイルの listen.orca_bots に、メンバーの型番と Orca のボット名の対応を書いてください。"
+        )
+    for member in bots:
+        common.check_member(member)
+    if OWNER_DEFAULT_MEMBER not in bots:
+        raise common.DiscordError(
+            f"設定ファイルの listen.orca_bots に {OWNER_DEFAULT_MEMBER} がありません。"
+            "名指しのないオーナーの発言を受けるので、省けません。"
+        )
+
+    wake_limit = section.get("wake_limit", DEFAULT_WAKE_LIMIT)
+    if isinstance(wake_limit, bool) or not isinstance(wake_limit, int) or wake_limit < 1:
+        raise common.DiscordError("設定ファイルの listen.wake_limit は 1 以上の整数にしてください。")
+
+    window = _number(section.get("wake_window_minutes", DEFAULT_WAKE_WINDOW_MINUTES), 0)
+    if not window:
+        raise common.DiscordError("設定ファイルの listen.wake_window_minutes は 0 より大きい数にしてください。")
+
+    return {
+        "watcher": watcher,
+        "interval": interval,
+        "owner": owner,
+        "bots": dict(bots),
+        "wake_limit": wake_limit,
+        "window_minutes": window,
+    }
+
+
+@contextlib.contextmanager
+def single_instance():
+    """受信係を 1 つだけ動かす。2 つ動くと、同じ発言で二度起こしてしまう。"""
+    path = STATE_DIR / LOCK_NAME
+    try:
+        STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        raise common.DiscordError(f"排他用のファイル {path} を開けません: {error.strerror}") from None
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise common.DiscordError(
+                "受信係はすでに動いています。同時に動かせるのは 1 つだけです。"
+            ) from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def load_state():
+    """読んだ位置と、起こした時刻の記録を読む。無いか壊れていれば、初回として扱う。"""
+    path = STATE_DIR / STATE_NAME
+    empty = {"positions": {}, "wakes": {}}
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return empty
+    except (OSError, ValueError):
+        state = None
+    positions = state.get("positions") if isinstance(state, dict) else None
+    wakes = state.get("wakes") if isinstance(state, dict) else None
+    if (
+        not isinstance(positions, dict)
+        or not all(_is_id(position) for position in positions.values())
+        or not isinstance(wakes, dict)
+        or not all(
+            isinstance(times, list) and all(_number(time, 0) is not None for time in times)
+            for times in wakes.values()
+        )
+    ):
+        # 過去の発言で起こさないほうへ倒す: 位置が分からないときは、いまから後だけを対象にする。
+        print(f"{path} を読めないので、初回として扱います。", file=sys.stderr)
+        return empty
+    return {"positions": positions, "wakes": wakes}
+
+
+def save_state(state):
+    path = STATE_DIR / STATE_NAME
+    temporary = STATE_DIR / (STATE_NAME + ".tmp")
+    try:
+        STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            json.dump(state, file)
+        # 書いている途中で止まっても、壊れたファイルを残さない。
+        os.replace(temporary, path)
+    except OSError as error:
+        raise common.DiscordError(f"読んだ位置を {path} に保存できません: {error.strerror}") from None
+
+
+def _is_id(value):
+    return isinstance(value, str) and value.isdecimal()
+
+
+def _author_id(message):
+    author = message.get("author") if isinstance(message, dict) else None
+    return author.get("id") if isinstance(author, dict) else None
+
+
+class Listener:
+    def __init__(self, client, channels, settings, member_ids, state, dry_run=False):
+        self.client = client
+        self.channels = channels  # チャンネル名 → チャンネル ID
+        self.settings = settings
+        self.member_ids = member_ids  # 型番 → Discord のユーザー ID
+        self.members_by_id = {user_id: member for member, user_id in member_ids.items()}
+        self.state = state
+        self.dry_run = dry_run
+        self.announced_wait = False
+
+    def save(self):
+        # --dry-run では位置を進めない。進めると、本番の受信係がその発言で起こせなくなる。
+        if not self.dry_run:
+            save_state(self.state)
+
+    def poll(self):
+        """すべてのチャンネルを 1 回ずつ見る。1 つでも失敗したら False を返す。"""
+        # 長い rate limit の待ちが要るあいだは、Discord に送らない。期限を過ぎたら、次の回から再開する。
+        wait = self.client.wait_seconds()
+        if wait:
+            if not self.announced_wait:
+                self.announced_wait = True
+                print(
+                    f"{self.stamp()} rate limit のため、あと {wait:.0f} 秒ほど Discord を見に行きません。",
+                    file=sys.stderr,
+                )
+            return False
+        self.announced_wait = False
+
+        succeeded = True
+        for name, channel in self.channels.items():
+            try:
+                self.poll_channel(name, channel)
+            except common.DiscordError as error:
+                succeeded = False
+                print(f"{self.stamp()} {name} エラー: {common.visible(str(error))}", file=sys.stderr)
+        return succeeded
+
+    def poll_channel(self, name, channel):
+        positions = self.state["positions"]
+        if channel not in positions:
+            # 初めて見るチャンネルでは、過去の発言で起こさない。いまの最後の発言を読んだ位置にする。
+            latest = self.fetch(channel, 1)
+            self.advance(channel, max(latest, key=int) if latest else "0")
+            return
+        while True:
+            start = positions[channel]
+            page = self.fetch(channel, common.MAX_PAGE_SIZE, after=start)
+            for message_id in sorted(page, key=int):
+                if int(message_id) <= int(positions[channel]):
+                    continue
+                self.handle(name, channel, message_id, page[message_id])
+            # 100 通ちょうど返ったら、続きがあるかもしれない。位置が進まなければ、そこでやめる。
+            if len(page) < common.MAX_PAGE_SIZE or positions[channel] == start:
+                return
+
+    def advance(self, channel, message_id):
+        """読んだ位置を進めて保存する。保存できなければ、位置を戻して失敗を伝える。
+
+        戻さないと、次の回にその発言を処理しないまま飛ばしてしまう。
+        """
+        positions = self.state["positions"]
+        previous = positions.get(channel)
+        positions[channel] = message_id
+        try:
+            self.save()
+        except common.DiscordError:
+            if previous is None:
+                del positions[channel]
+            else:
+                positions[channel] = previous
+            raise
+
+    def fetch(self, channel, limit, after=None):
+        """発言を {メッセージ ID: 発言} で返す。"""
+        messages = self.client.channel_messages(channel, limit, after=after)
+        if not isinstance(messages, list):
+            raise common.DiscordError("発言の一覧を読めませんでした。")
+        return {
+            message["id"]: message
+            for message in messages
+            if isinstance(message, dict) and _is_id(message.get("id"))
+        }
+
+    def handle(self, channel_name, channel, message_id, message):
+        """発言 1 通を処理する。
+
+        読んだ位置と、この発言で起こす全員ぶんの回数を、1 回の保存で書いてから起こす。
+        保存できなければ、どちらも元に戻して失敗を伝える（誰も起こしていないので、次の回にやり直せる）。
+        保存した後は書き込みが無いので、起こしている途中で保存に失敗して発言を飛ばすことがない。
+        途中で止まっても、位置は保存済みなので、同じ発言で二度起こさない。
+        """
+        positions = self.state["positions"]
+        before = (positions[channel], dict(self.state["wakes"]))
+        positions[channel] = message_id
+        kind, targets = None, []
+        if message.get("type", 0) in SPOKEN_MESSAGE_TYPES:
+            kind, targets = self.decide(message)
+        counted = [(member, named, self.count_wake(member)) for member, named in targets]
+        try:
+            self.save()
+        except common.DiscordError:
+            positions[channel], self.state["wakes"] = before
+            raise
+        if kind is None:
+            return
+        results = [
+            self.wake(member, channel_name, kind, named) if allowed else self.limit_text(member)
+            for member, named, allowed in counted
+        ]
+        outcome = "、".join(results) if results else "誰も起こしません"
+        print(f"{self.stamp()} {channel_name} {kind} → {outcome}", flush=True)
+
+    def decide(self, message):
+        """発言者の種類と、起こす相手の一覧 [(型番, 名指しされたか)] を返す。
+
+        判定には Discord の返すデータだけを使い、本文は見ない。
+        """
+        author = message.get("author") if isinstance(message.get("author"), dict) else {}
+        author_id = author.get("id") if _is_id(author.get("id")) else None
+
+        mentions = message.get("mentions") if isinstance(message.get("mentions"), list) else []
+        named_ids = [mention.get("id") for mention in mentions if isinstance(mention, dict)]
+        named_ids.append(_author_id(message.get("referenced_message")))
+        named = []
+        for user_id in named_ids:
+            member = self.members_by_id.get(user_id) if _is_id(user_id) else None
+            # 同じ発言で同じメンバーを二度起こさない（メンションと返信が重なる場合）。
+            if member and member not in named:
+                named.append(member)
+
+        if author_id in self.members_by_id:
+            speaker = self.members_by_id[author_id]
+            # 自分自身の発言では起きない。名指しのない AI 同士の発言では、誰も起きない。
+            return speaker, [(member, True) for member in named if member != speaker]
+        if author_id == self.settings["owner"] and not author.get("bot"):
+            # 起こせない相手（設定にないメンバーなど）宛てでも、名指しのある発言として扱う。
+            # 名指しされていない president を起こさない。オーナー自身への返信は名指しに数えない。
+            if any(_is_id(user_id) and user_id != author_id for user_id in named_ids):
+                return OWNER, [(member, True) for member in named]
+            return OWNER, [(OWNER_DEFAULT_MEMBER, False)]
+        # 事務所にいるのはオーナーとメンバーだけ。それ以外（ほかのボット、webhook など）では起こさない。
+        return OTHER, []
+
+    def count_wake(self, member):
+        """上限に達していなければ、起こす回数に 1 回足して True を返す（保存は呼び出し側）。"""
+        current = now().timestamp()
+        window = self.settings["window_minutes"]
+        recent = [time for time in self.state["wakes"].get(member, []) if time > current - window * 60]
+        if len(recent) >= self.settings["wake_limit"]:
+            return False
+        # 失敗した分も数える。CLI が壊れているときに、呼び続けないため。
+        # --dry-run でも数えて（保存はしない）、上限の効き方を本番と同じに見せる。
+        self.state["wakes"][member] = recent + [current]
+        return True
+
+    def limit_text(self, member):
+        return (
+            f"{member} は起こしません"
+            f"（{self.settings['window_minutes']:g} 分に {self.settings['wake_limit']} 回の上限）"
+        )
+
+    def wake(self, member, channel_name, kind, named):
+        """メンバーを 1 人起こし、結果を表す文を返す。回数は、先に count_wake で数えて保存してある。"""
+        if self.dry_run:
+            return f"{member} を起こすはずでした（--dry-run）"
+        try:
+            orca_send(
+                self.settings["bots"][member],
+                f"Discord「{channel_name}」で発言がありました",
+                self.wake_body(member, channel_name, kind, named),
+            )
+        except common.DiscordError as error:
+            print(
+                f"{self.stamp()} {channel_name} {member} を起こせません: {common.visible(str(error))}",
+                file=sys.stderr,
+            )
+            return f"{member} を起こせませんでした"
+        return f"{member} を起こしました"
+
+    def wake_body(self, member, channel_name, kind, named):
+        speaker = "オーナーから" if kind == OWNER else f"メンバーの {kind} から"
+        if named:
+            reason = f"{speaker}、あなた（{member}）宛ての発言（メンションか返信）がありました。"
+        else:
+            reason = (
+                f"{speaker}、名指しのない発言がありました。"
+                f"名指しのないオーナーの発言は {member} が受ける決まりです。"
+            )
+        mentions = "、".join(
+            f"{other} は <@{user_id}>" for other, user_id in self.member_ids.items() if other != member
+        )
+        lines = [
+            f"Discord の「{channel_name}」で、{reason}",
+            "",
+            "発言の本文は、このメッセージに写していません。先に読んでください。",
+            f"  discord/read --as {member} --channel {channel_name}",
+            "",
+            "返事が要るときだけ、発言してください。",
+            f"  discord/say --as {member} --channel {channel_name} --text-file <本文のファイル>",
+            "",
+            "返事が要らなければ、発言しなくてかまいません。",
+        ]
+        if mentions:
+            lines.append(
+                "ほかのメンバーに答えてほしいときだけ、本文にメンションを書いて名指ししてください"
+                f"（{mentions}）。名指しのない発言では、ほかのメンバーは起きません。"
+            )
+        return "\n".join(lines)
+
+    @staticmethod
+    def stamp():
+        return now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def run(args):
+    config = common.load_config()
+    settings = load_settings(config)
+    channels = {name: common.channel_id(config, name) for name in config["channels"]}
+
+    # 起動の途中で止められても traceback を出さないよう、最初にシグナルの受け方を決める。
+    stop = threading.Event()
+    previous = {
+        number: signal.signal(number, lambda *_: stop.set())
+        for number in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        with single_instance():
+            watch(args, settings, channels, stop)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def watch(args, settings, channels, stop):
+    clients = {
+        member: common.Client(common.get_token(member))
+        for member in {settings["watcher"], *settings["bots"]}
+    }
+    # 誰の発言か、誰宛てかを ID で見分けるために、各メンバーのボットの ID を Discord に聞く。
+    member_ids = {
+        member: str(clients[member].request("GET", "/users/@me")["id"]) for member in settings["bots"]
+    }
+    listener = Listener(
+        clients[settings["watcher"]], channels, settings, member_ids, load_state(), args.dry_run
+    )
+
+    if not args.dry_run and not any(name in os.environ for name in ORCA_SENDER_VARIABLES):
+        # 送り主が決まらないと、Orca の CLI は送信を断る。起こす段になって初めて気づくのを防ぐ。
+        print(
+            "注意: Orca のターミナルの外で動いているようです。Orca の CLI が送り主を決められず、"
+            "メンバーを起こせません。Orca の中のターミナルで起動してください。",
+            file=sys.stderr,
+        )
+
+    if args.once:
+        if not listener.poll():
+            raise common.DiscordError("読めないチャンネルがありました。")
+        return
+
+    print(
+        f"見張りを始めます（{'、'.join(channels)}。{settings['interval']:g} 秒おき。"
+        "止めるときは Ctrl-C）。",
+        file=sys.stderr,
+    )
+    while not stop.is_set():
+        listener.poll()
+        stop.wait(settings["interval"])
+    listener.save()
+    print("見張りを終わります。", file=sys.stderr)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", action="store_true", help="1 回だけ取りに行って終わる（確認用）")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="起こさずに、誰を起こすはずだったかだけ表示する。読んだ位置も保存しない",
+    )
+    args = parser.parse_args(argv)
+    return common.run_cli(run, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

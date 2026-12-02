@@ -13,6 +13,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -288,7 +289,7 @@ class ReadTest(DiscordTestCase):
 
         self.assertEqual(code, 0)
         lines = stdout.splitlines()
-        time = common.sent_at(history[1]).astimezone().strftime("%Y-%m-%d %H:%M")
+        time = common.sent_at(history[1]).astimezone(common.JST).strftime("%Y-%m-%d %H:%M")
         self.assertEqual(lines[0], f"{time} 社長: 一番目")
         self.assertTrue(lines[1].endswith(" プロデューサー: 二番目"))
         method, url, headers, _ = discord.calls[0]
@@ -299,6 +300,16 @@ class ReadTest(DiscordTestCase):
     def test_rejects_limit_over_100(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             read.main(["--as", "producer", "--channel", "会議室", "--limit", "101"])
+
+    def test_shows_time_in_japan_time_regardless_of_local_timezone(self):
+        history = [message(1, "222", "プロデューサー", "夜の発言", minutes_ago=0)]
+        history[0]["timestamp"] = "2026-12-02T15:30:00.000000+00:00"
+        with mock.patch.dict(os.environ, {"TZ": "America/New_York"}):
+            time.tzset()
+            self.addCleanup(time.tzset)
+            _, stdout, _ = self.run_command(read, self.ARGV, FakeDiscord(history))
+
+        self.assertEqual(stdout, "2026-12-03 00:30 プロデューサー: 夜の発言\n")
 
 
     def test_makes_terminal_control_characters_visible(self):
@@ -428,6 +439,78 @@ class RateLimitTest(DiscordTestCase):
         self.assertEqual(self.sleeps, [])
         self.assertEqual(len(discord.calls), 2)
         self.assertEqual(discord.posts(), [])
+
+    def blocked_client(self, *responses):
+        """長い待ちを求める応答を受ける Client と、時計を進める関数を返す。"""
+        clock = [1000.0]
+        patcher = mock.patch.object(common.time, "monotonic", lambda: clock[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        discord = FakeDiscord(queued=responses)
+        patcher = mock.patch.object(common, "http_send", discord)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        return common.Client(TOKEN), discord, advance
+
+    def test_does_not_resend_before_long_retry_after_passes(self):
+        # 429 で 900 秒待てと言われたら、同じ Client は 900 秒たつまで送らない（常駐の受信係の再試行）。
+        client, discord, advance = self.blocked_client(response(429, {"retry_after": 900}))
+        with self.assertRaises(common.DiscordError):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), 1)
+
+        for seconds in (10, 889):
+            advance(seconds)
+            with self.assertRaisesRegex(common.DiscordError, "次に送れるまで"):
+                client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), 1)
+
+        advance(2)
+        self.assertEqual(len(client.channel_messages(CHANNEL_ID, 1)), 1)
+        self.assertEqual(len(discord.calls), 2)
+        self.assertEqual(self.sleeps, [])
+
+    def test_records_long_retry_after_from_the_last_retry(self):
+        # 再試行を使い切った最後の 429 が 900 秒待てと言う。その待ちも、次に送ってよい時刻として覚える。
+        short = response(429, {"retry_after": 1})
+        last = response(429, {"retry_after": 900, "global": True})
+        client, discord, advance = self.blocked_client(*[short] * common.MAX_RETRIES, last)
+        with self.assertRaisesRegex(common.DiscordError, "再試行でやめました"):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), common.MAX_RETRIES + 1)
+        self.assertEqual(self.sleeps, [1.0] * common.MAX_RETRIES)
+        self.assertAlmostEqual(client.wait_seconds(), 900)
+
+        advance(10)
+        with self.assertRaisesRegex(common.DiscordError, "次に送れるまで"):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), common.MAX_RETRIES + 1)
+
+        advance(891)
+        self.assertEqual(len(client.channel_messages(CHANNEL_ID, 1)), 1)
+        self.assertEqual(len(discord.calls), common.MAX_RETRIES + 2)
+
+    def test_sends_again_after_long_reset_after_passes(self):
+        # 成功の応答で残り 0・リセットまで 900 秒。期限までは送らず、過ぎたらまた送れる。
+        headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "900"}
+        client, discord, advance = self.blocked_client(response(200, [], headers))
+        self.assertEqual(client.channel_messages(CHANNEL_ID, 1), [])
+        self.assertAlmostEqual(client.wait_seconds(), 900)
+
+        advance(899)
+        with self.assertRaisesRegex(common.DiscordError, "次に送れるまで"):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), 1)
+
+        advance(2)
+        self.assertEqual(client.wait_seconds(), 0)
+        self.assertEqual(len(client.channel_messages(CHANNEL_ID, 1)), 1)
+        self.assertEqual(len(discord.calls), 2)
+        self.assertEqual(self.sleeps, [])
 
     def test_reports_discord_error_without_token(self):
         discord = FakeDiscord(queued=[response(403, {"message": "Missing Access", "code": 50001})])

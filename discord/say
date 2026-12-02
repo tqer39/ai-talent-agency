@@ -5,7 +5,6 @@ import argparse
 import contextlib
 import fcntl
 import os
-import pwd
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,8 +16,7 @@ DEFAULT_SAY_LIMIT = 10
 SAY_LIMIT_WINDOW = timedelta(minutes=30)
 # parse に入れた種類だけがメンションとして働く。everyone（@everyone と @here）と roles を外す。
 ALLOWED_MENTIONS = {"parse": ["users"]}
-# 同じ OS ユーザーのどの起動からも同じ場所になるよう、TMPDIR や HOME などの環境変数を使わない。
-LOCK_DIR = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library" / "Caches" / "ai-talent-agency-discord"
+LOCK_DIR = common.CACHE_DIR
 
 
 def read_text(args):

@@ -272,11 +272,13 @@ class WakeRuleTest(ListenTestCase):
             {"id": "20"},
             {"id": "21", "type": 19, "author": {"id": OWNER_ID}, "mentions": None, "referenced_message": None},
             {"id": "x"},
+            {"id": "22", "author": {"id": ["900"]}, "mentions": {"id": "101"}, "referenced_message": "x"},
+            {"id": "23", "author": {"id": OWNER_ID}, "mentions": [{"id": ["101"]}, "x"]},
         )
         code, _, _ = self.listen_once()
 
         self.assertEqual(code, 0)
-        self.assertEqual(self.woken(), [BOTS["president"]])
+        self.assertEqual(self.woken(), [BOTS["president"]] * 2)
 
 
 class WakeMessageTest(ListenTestCase):

@@ -273,13 +273,14 @@ class Listener:
         判定には Discord の返すデータだけを使い、本文は見ない。
         """
         author = message.get("author") if isinstance(message.get("author"), dict) else {}
-        author_id = author.get("id")
+        author_id = author.get("id") if _is_id(author.get("id")) else None
 
-        named_ids = [mention.get("id") for mention in message.get("mentions") or [] if isinstance(mention, dict)]
+        mentions = message.get("mentions") if isinstance(message.get("mentions"), list) else []
+        named_ids = [mention.get("id") for mention in mentions if isinstance(mention, dict)]
         named_ids.append(_author_id(message.get("referenced_message")))
         named = []
         for user_id in named_ids:
-            member = self.members_by_id.get(user_id)
+            member = self.members_by_id.get(user_id) if _is_id(user_id) else None
             # 同じ発言で同じメンバーを二度起こさない（メンションと返信が重なる場合）。
             if member and member not in named:
                 named.append(member)
@@ -363,51 +364,56 @@ def run(args):
     settings = load_settings(config)
     channels = {name: common.channel_id(config, name) for name in config["channels"]}
 
-    with single_instance():
-        clients = {
-            member: common.Client(common.get_token(member))
-            for member in {settings["watcher"], *settings["bots"]}
-        }
-        # 誰の発言か、誰宛てかを ID で見分けるために、各メンバーのボットの ID を Discord に聞く。
-        member_ids = {
-            member: str(clients[member].request("GET", "/users/@me")["id"]) for member in settings["bots"]
-        }
-        listener = Listener(
-            clients[settings["watcher"]], channels, settings, member_ids, load_state(), args.dry_run
+    # 起動の途中で止められても traceback を出さないよう、最初にシグナルの受け方を決める。
+    stop = threading.Event()
+    previous = {
+        number: signal.signal(number, lambda *_: stop.set())
+        for number in (signal.SIGINT, signal.SIGTERM)
+    }
+    try:
+        with single_instance():
+            watch(args, settings, channels, stop)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def watch(args, settings, channels, stop):
+    clients = {
+        member: common.Client(common.get_token(member))
+        for member in {settings["watcher"], *settings["bots"]}
+    }
+    # 誰の発言か、誰宛てかを ID で見分けるために、各メンバーのボットの ID を Discord に聞く。
+    member_ids = {
+        member: str(clients[member].request("GET", "/users/@me")["id"]) for member in settings["bots"]
+    }
+    listener = Listener(
+        clients[settings["watcher"]], channels, settings, member_ids, load_state(), args.dry_run
+    )
+
+    if not args.dry_run and not any(name in os.environ for name in ORCA_SENDER_VARIABLES):
+        # 送り主が決まらないと、Orca の CLI は送信を断る。起こす段になって初めて気づくのを防ぐ。
+        print(
+            "注意: Orca のターミナルの外で動いているようです。Orca の CLI が送り主を決められず、"
+            "メンバーを起こせません。Orca の中のターミナルで起動してください。",
+            file=sys.stderr,
         )
 
-        if not args.dry_run and not any(name in os.environ for name in ORCA_SENDER_VARIABLES):
-            # 送り主が決まらないと、Orca の CLI は送信を断る。起こす段になって初めて気づくのを防ぐ。
-            print(
-                "注意: Orca のターミナルの外で動いているようです。Orca の CLI が送り主を決められず、"
-                "メンバーを起こせません。Orca の中のターミナルで起動してください。",
-                file=sys.stderr,
-            )
+    if args.once:
+        if not listener.poll():
+            raise common.DiscordError("読めないチャンネルがありました。")
+        return
 
-        if args.once:
-            if not listener.poll():
-                raise common.DiscordError("読めないチャンネルがありました。")
-            return
-
-        stop = threading.Event()
-        previous = {
-            number: signal.signal(number, lambda *_: stop.set())
-            for number in (signal.SIGINT, signal.SIGTERM)
-        }
-        try:
-            print(
-                f"見張りを始めます（{'、'.join(channels)}。{settings['interval']:g} 秒おき。"
-                "止めるときは Ctrl-C）。",
-                file=sys.stderr,
-            )
-            while not stop.is_set():
-                listener.poll()
-                stop.wait(settings["interval"])
-            listener.save()
-            print("見張りを終わります。", file=sys.stderr)
-        finally:
-            for number, handler in previous.items():
-                signal.signal(number, handler)
+    print(
+        f"見張りを始めます（{'、'.join(channels)}。{settings['interval']:g} 秒おき。"
+        "止めるときは Ctrl-C）。",
+        file=sys.stderr,
+    )
+    while not stop.is_set():
+        listener.poll()
+        stop.wait(settings["interval"])
+    listener.save()
+    print("見張りを終わります。", file=sys.stderr)
 
 
 def main(argv=None):

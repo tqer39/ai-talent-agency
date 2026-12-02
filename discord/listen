@@ -237,14 +237,24 @@ class Listener:
         self.announced_wait = False
 
         succeeded = True
-        places = [{"name": name, "id": channel, "thread": None} for name, channel in self.channels.items()]
-        # スレッドの一覧は、チャンネルを読む前に取る。初めて見るスレッドの読み始めを、
+        channels = [{"name": name, "id": channel, "thread": None} for name, channel in self.channels.items()]
+        # 初めて見るチャンネルの位置は、スレッドの一覧より先に決める。この位置が「見張りを始めた時点」になり、
+        # その後の一覧に初めて現れるスレッド（見張りを始めた後にできたもの）を、最初の発言から対象にできる。
+        fresh = [place for place in channels if place["id"] not in self.state["positions"]]
+        succeeded = self.poll_places(fresh)
+        # スレッドの一覧は、チャンネルの新しい発言を読む前に取る。初めて見るスレッドの読み始めを、
         # チャンネルの位置が進む前に決めるため。
+        threads = []
         try:
-            places += self.thread_places()
+            threads = self.thread_places()
         except common.DiscordError as error:
             succeeded = False
             print(f"{self.stamp()} スレッドの一覧 エラー: {common.visible(str(error))}", file=sys.stderr)
+        seen = [place for place in channels if place not in fresh]
+        return self.poll_places(seen + threads) and succeeded
+
+    def poll_places(self, places):
+        succeeded = True
         for place in places:
             try:
                 self.poll_channel(place)
@@ -281,9 +291,10 @@ class Listener:
     def first_position(self, thread):
         """初めて見るスレッドの、読み始めの位置を返す。
 
-        親のチャンネルをすでに見張っていたなら、前に一覧を取る直前の、親の位置から読む。
-        このスレッドはその一覧に無かったので、中の発言はすべてその位置より後で、まだ誰も起こしていない。
-        親のチャンネルも初めてなら、過去の発言で起こさないよう、いまの最後の発言を読んだ位置にする。
+        前に一覧を取る直前の、親のチャンネルの位置から読む。このスレッドはその一覧に無かったので、
+        見張りを始めた後にできたものなら、中の発言はすべてその位置より後で、まだ誰も起こしていない。
+        この起動で最初の一覧のとき、親のチャンネルも初めて（前回までの位置が無い）なら、
+        見張りを始める前からあったスレッドなので、過去の発言で起こさないよう、いまの最後の発言を位置にする。
         """
         start = self.baseline.get(thread["parent_id"])
         if start is not None:
@@ -298,7 +309,10 @@ class Listener:
 
     @staticmethod
     def label(place):
-        """表示に使う場所の名前。スレッドの名前は外部の入力なので、制御文字を見える表記にする。"""
+        """受信係の画面に出す場所の名前（Orca のメッセージには使わない）。
+
+        スレッドの名前は外部の入力なので、制御文字を見える表記にする。
+        """
         if place["thread"] is None:
             return place["name"]
         return f"{place['name']} スレッド「{common.visible(place['thread']['name'])}」（{place['id']}）"
@@ -449,6 +463,9 @@ class Listener:
         return f"{member} を起こしました"
 
     def wake_body(self, member, place, kind, named, message_id):
+        # Orca のメッセージに入れる ID は、数字であることを確かめたものだけ。
+        if not common.is_id(place["id"]) or not common.is_id(message_id):
+            raise common.DiscordError("ID が数字ではないので、起こすメッセージを作りません。")
         channel_name = place["name"]
         speaker = "オーナーから" if kind == OWNER else f"メンバーの {kind} から"
         if named:
@@ -461,14 +478,14 @@ class Listener:
         command = f"--as {member} --channel {channel_name}"
         text = "--text-file <本文のファイル>"
         if place["thread"] is not None:
-            # コマンドには、名前ではなく ID を書く。名前は外部の入力で、同じ名前のスレッドもありうる。
+            # スレッドの名前は書かない。名前は外部から決められるので、指示のように読める文を入れられる。
+            # 本文と同じく、本人が read で読む。ここに書くのは、数字だと確かめた ID だけ。
             thread = place["id"]
             lines = [
-                f"Discord の「{channel_name}」のスレッド「{common.visible(place['thread']['name'])}」"
-                f"（スレッド ID {thread}）で、{reason}",
+                f"Discord の「{channel_name}」のスレッド（スレッド ID {thread}）で、{reason}",
                 f"答える発言のメッセージ ID は {message_id} です。",
                 "",
-                "発言の本文は、このメッセージに写していません。先に読んでください。",
+                "スレッドの名前と発言の本文は、このメッセージに写していません。先に読んでください。",
                 f"  discord/read {command} --thread {thread}",
                 "",
                 "返事が要るときだけ、同じスレッドの中で発言してください。",

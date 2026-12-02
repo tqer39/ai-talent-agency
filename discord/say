@@ -138,7 +138,7 @@ def find_source(client, channel, channel_name, message_id):
 def default_thread_name(source):
     """--thread-name を省いたときのスレッド名。発言の本文からは作らない。
 
-    スレッド名は受信係が Orca のメッセージに書く。本文から作ると、本文が Orca に写ってしまう。
+    話題が分かる名前は、答える側が付けるもの。既定は、中身によらない日時にする。
     """
     return f"{common.format_time(common.sent_at(source))} の発言"
 

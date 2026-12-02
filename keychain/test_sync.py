@@ -288,6 +288,62 @@ class ErrorTest(SyncTestCase):
                 self.assertIsNone(self.stored("president"))
                 self.assertEqual(len(self.system.writes()), 2)
 
+    def line_length(self, member, value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
+        line = f"add-generic-password -U -s {DISCORD_SERVICE} -a {member} -w {escaped}\n"
+        return len(line.encode())
+
+    def value_filling_line(self, member, length, character="x"):
+        """コマンド 1 行全体が、ちょうど length バイトになる値を作る。"""
+        per_character = self.line_length(member, character) - self.line_length(member, "")
+        count, rest = divmod(length - self.line_length(member, ""), per_character)
+        self.assertEqual(rest, 0)
+        value = character * count
+        self.secrets.append(value)
+        return value
+
+    def test_line_at_the_limit_is_written(self):
+        value = self.value_filling_line("president", sync.MAX_SECURITY_LINE_BYTES)
+        self.system.vault[reference("president")] = value
+        code, _, _ = self.run_sync()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.stored("president"), value)
+
+    def test_line_over_the_limit_is_rejected_before_security_runs(self):
+        value = self.value_filling_line("president", sync.MAX_SECURITY_LINE_BYTES + 1)
+        self.system.keychain[(DISCORD_SERVICE, "president")] = OLD_VALUE
+        self.system.vault[reference("president")] = value
+        code, out, err = self.run_sync()
+        self.assertEqual(code, 1)
+        self.assertIn("discord-president", err)
+        self.assertIn("長すぎ", err)
+        self.assertIn("写しませんでした", err)
+        self.assertEqual(self.stored("president"), OLD_VALUE)
+        self.assertEqual(len(self.system.writes()), 2)
+        self.assertIn("3 件のうち 2 件を写しました。", out)
+
+    def test_limit_counts_the_escaped_line(self):
+        # エスケープ前は上限に収まるが、エスケープすると 2 倍になって越える。
+        value = self.value_filling_line("president", sync.MAX_SECURITY_LINE_BYTES + 1, character="'")
+        self.assertLess(len(value) + self.line_length("president", ""), sync.MAX_SECURITY_LINE_BYTES)
+        self.system.vault[reference("president")] = value
+        code, _, err = self.run_sync()
+        self.assertEqual(code, 1)
+        self.assertIn("長すぎ", err)
+        self.assertIsNone(self.stored("president"))
+        self.assertEqual(len(self.system.writes()), 2)
+
+    def test_limit_counts_names_from_the_map(self):
+        # 値は短くても、対応表の名前が長いと 1 行に収まらない。
+        item = {**MapTest.ITEM, "keychain_account": "a" * sync.MAX_SECURITY_LINE_BYTES}
+        self.system.vault[item["op_reference"]] = "x-value-NOT-REAL"
+        self.secrets.append("x-value-NOT-REAL")
+        self.use_map([item])
+        code, _, err = self.run_sync()
+        self.assertEqual(code, 1)
+        self.assertIn("長すぎ", err)
+        self.assertEqual(self.system.writes(), [])
+
     def test_keychain_write_failure(self):
         self.system.write_status = 45
         code, out, err = self.run_sync()
@@ -382,6 +438,7 @@ class RunCommandTest(unittest.TestCase):
     """差し替えていない run_command そのもの。害のないコマンドだけを動かす。"""
 
     SHOW = "import os, sys; sys.stdout.write(os.environ.get('OP_SERVICE_ACCOUNT_TOKEN', 'なし'))"
+    DUMP = "import json, os, sys; json.dump(dict(os.environ), sys.stdout)"
 
     def setUp(self):
         environment = mock.patch.dict(os.environ)
@@ -389,12 +446,57 @@ class RunCommandTest(unittest.TestCase):
         self.addCleanup(environment.stop)
         os.environ.pop(sync.OP_TOKEN_ENV, None)
 
+    def child_environment(self, **kwargs):
+        command = [sys.executable, "-c", self.DUMP]
+        status, output, _ = sync.run_command(command, **kwargs)
+        self.assertEqual(status, 0)
+        return json.loads(output)
+
     def test_extra_env_reaches_only_that_child(self):
         command = [sys.executable, "-c", self.SHOW]
         result = sync.run_command(command, extra_env={sync.OP_TOKEN_ENV: SERVICE_TOKEN})
         self.assertEqual(result, (0, SERVICE_TOKEN, ""))
         self.assertNotIn(sync.OP_TOKEN_ENV, os.environ)
         self.assertEqual(sync.run_command(command), (0, "なし", ""))
+
+    def test_parent_credentials_do_not_reach_children(self):
+        parent = {
+            "OP_CONNECT_HOST": "https://connect.invalid",
+            "OP_CONNECT_TOKEN": "connect-token-NOT-REAL",
+            "OP_SERVICE_ACCOUNT_TOKEN": "parent-token-NOT-REAL",
+            "OP_SESSION_example": "session-NOT-REAL",
+            "OP_ACCOUNT": "example",
+            "AWS_SECRET_ACCESS_KEY": "aws-NOT-REAL",
+            "DISCORD_TOKEN": "discord-NOT-REAL",
+        }
+        os.environ.update(parent)
+        before = dict(os.environ)
+
+        # security のように、何も足さない子: 親の認証情報が 1 つも渡らない。
+        plain = self.child_environment()
+        for name in parent:
+            self.assertNotIn(name, plain)
+        self.assertEqual([name for name in plain if name.startswith("OP_")], [])
+
+        # op のように、トークンを足す子: OP_ で始まるのは、渡したトークンだけ。
+        with_token = self.child_environment(extra_env={sync.OP_TOKEN_ENV: SERVICE_TOKEN})
+        self.assertEqual(
+            {name: value for name, value in with_token.items() if name.startswith("OP_")},
+            {sync.OP_TOKEN_ENV: SERVICE_TOKEN},
+        )
+        for name in ("AWS_SECRET_ACCESS_KEY", "DISCORD_TOKEN"):
+            self.assertNotIn(name, with_token)
+
+        self.assertEqual(dict(os.environ), before)
+
+    def test_children_get_only_the_listed_variables(self):
+        os.environ["PATH"] = os.environ.get("PATH", "/usr/bin:/bin")
+        os.environ["HOME"] = os.environ.get("HOME", "/tmp")
+        os.environ["SOMETHING_ELSE"] = "x"
+        child = self.child_environment()
+        self.assertEqual(child["PATH"], os.environ["PATH"])
+        self.assertEqual(child["HOME"], os.environ["HOME"])
+        self.assertNotIn("SOMETHING_ELSE", child)
 
     def test_stdin_text_is_passed(self):
         command = [sys.executable, "-c", "import sys; sys.stdout.write(sys.stdin.read().upper())"]

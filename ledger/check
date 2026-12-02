@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""リポジトリの記録どうしの食い違いを、1 件 1 行で表示する。
+
+何も書き換えず、ネットワークにも出ない。Git で追跡されているファイルだけを読む。
+全部そろっていれば 0、1 件でも食い違いがあれば 1 で終わる。
+"""
+
+import argparse
+import datetime
+import json
+import posixpath
+import re
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import unquote
+
+ROOT = Path(__file__).resolve().parent.parent
+DISCORD_KEYCHAIN_SERVICE = "ai-talent-agency-discord"
+
+MEMBERS_DIR = "members/"
+KEYCHAIN_MAP = "keychain/map.json"
+DISCORD_CONFIG = "discord/config.example.json"
+AVATAR_LEDGER = "avatar/ledger.json"
+ACCOUNTS = "ledger/accounts.md"
+CHANNELS = "ledger/channels.md"
+HISTORY = "canon/history.md"
+MEETINGS_README = "meetings/README.md"
+
+_VERSION = re.compile(r"v\d+\.\d+")
+_HISTORY_ITEM = re.compile(r"- (\d{4}-\d{2}-\d{2}): \S")
+_MEETING_FILE = re.compile(r"meetings/\d{4}-\d{2}-\d{2}-[^/]+\.md")
+_LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+_FENCE = re.compile(r"^\s*(```|~~~)")
+_INLINE_CODE = re.compile(r"`[^`]*`")
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
+_TABLE_SEPARATOR = re.compile(r"\|[\s:|-]+\|")
+
+
+class CheckError(Exception):
+    """利用者にそのまま見せるエラー。"""
+
+
+class Unreadable(Exception):
+    """読めない、または形が違うファイル。食い違いとして表示する。"""
+
+
+class Repo:
+    """Git で追跡されているファイルだけを読む。フォルダは歩かない。"""
+
+    def __init__(self, root):
+        self.root = Path(root)
+        try:
+            result = subprocess.run(
+                ["git", "ls-files", "-z"],
+                cwd=self.root,
+                capture_output=True,
+                check=False,
+            )
+        except FileNotFoundError:
+            raise CheckError("git コマンドがありません。") from None
+        if result.returncode != 0:
+            raise CheckError(f"git ls-files が失敗しました（終了コード {result.returncode}）。")
+        self.files = sorted(p for p in result.stdout.decode("utf-8").split("\0") if p)
+        self._tracked = set(self.files)
+
+    def has(self, path):
+        return path in self._tracked
+
+    def has_dir(self, path):
+        prefix = path.rstrip("/") + "/"
+        return any(f.startswith(prefix) for f in self.files)
+
+    def text(self, path):
+        if not self.has(path):
+            raise Unreadable(f"{path} が無い")
+        try:
+            return (self.root / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            raise Unreadable(f"{path} を読めない") from None
+
+    def json(self, path):
+        try:
+            return json.loads(self.text(path))
+        except json.JSONDecodeError:
+            raise Unreadable(f"{path} が JSON として読めない") from None
+
+
+def section(text, heading):
+    """「## 見出し」から次の「## 」までの行を返す。見出しが無ければ None。"""
+    lines = text.splitlines()
+    try:
+        start = lines.index(f"## {heading}")
+    except ValueError:
+        return None
+    body = []
+    for line in lines[start + 1 :]:
+        if line.startswith("## "):
+            break
+        body.append(line)
+    return body
+
+
+def first_column(lines):
+    """最初の表の、1 列目の値を返す。見出しの行と区切りの行は除く。表が無ければ None。"""
+    values = None
+    for line in lines:
+        line = line.strip()
+        if not line.startswith("|"):
+            if values is not None:
+                break
+            continue
+        if values is None:
+            values = []  # 見出しの行
+            continue
+        if _TABLE_SEPARATOR.fullmatch(line):
+            continue
+        values.append(line.strip("|").split("|")[0].strip().strip("`"))
+    return values
+
+
+def member_ids(repo):
+    return {
+        f[len(MEMBERS_DIR) : -len(".md")]
+        for f in repo.files
+        if f.startswith(MEMBERS_DIR) and f.endswith(".md") and "/" not in f[len(MEMBERS_DIR) :]
+    }
+
+
+def check_member_ids(repo, notes):
+    """型番の一覧が、members/ のファイル名とそろっているか。"""
+    problems = []
+    members = member_ids(repo)
+    if not members:
+        problems.append(f"型番: {MEMBERS_DIR} にファイルが無い")
+
+    def from_keychain():
+        items = repo.json(KEYCHAIN_MAP)["items"]
+        return {
+            i["keychain_account"]
+            for i in items
+            if i.get("keychain_service") == DISCORD_KEYCHAIN_SERVICE
+        }
+
+    def from_accounts():
+        ids = first_column(repo.text(ACCOUNTS).splitlines())
+        if ids is None:
+            raise Unreadable(f"{ACCOUNTS} に表が無い")
+        return set(ids)
+
+    sources = [
+        (f"{KEYCHAIN_MAP} の keychain_account", from_keychain),
+        (
+            f"{DISCORD_CONFIG} の listen.orca_bots",
+            lambda: set(repo.json(DISCORD_CONFIG)["listen"]["orca_bots"]),
+        ),
+        (f"{AVATAR_LEDGER} の members", lambda: set(repo.json(AVATAR_LEDGER)["members"])),
+        (f"{ACCOUNTS} の型番", from_accounts),
+    ]
+    for label, read in sources:
+        if label.startswith(AVATAR_LEDGER) and not repo.has(AVATAR_LEDGER):
+            notes.append(f"{AVATAR_LEDGER} が無いので、アイコンの台帳の型番は確かめていない")
+            continue
+        try:
+            ids = read()
+        except Unreadable as error:
+            problems.append(f"型番: {error}")
+            continue
+        except (KeyError, TypeError, AttributeError):
+            problems.append(f"型番: {label} の形が違う")
+            continue
+        for member in sorted(members - ids):
+            problems.append(f"型番: {member} が {label} に無い")
+        for member in sorted(ids - members):
+            problems.append(f"型番: {member} が {label} にあるが、{MEMBERS_DIR} に無い")
+    return problems
+
+
+def check_member_versions(repo, notes):
+    """members/ の各ファイルの「型番と版」の版と、「履歴」の最後の行の版が同じか。"""
+    problems = []
+    for member in sorted(member_ids(repo)):
+        path = f"{MEMBERS_DIR}{member}.md"
+        try:
+            text = repo.text(path)
+        except Unreadable as error:
+            problems.append(f"版: {error}")
+            continue
+        head = [line.strip() for line in section(text, "型番と版") or [] if line.strip()]
+        history = [line for line in section(text, "履歴") or [] if line.startswith("- ")]
+        head_parts = head[0].split() if head else []
+        if len(head_parts) != 2 or not _VERSION.fullmatch(head_parts[1]):
+            problems.append(f"版: {path} の「型番と版」に「型番 vX.Y」の行が無い")
+            continue
+        if head_parts[0] != member:
+            problems.append(f"版: {path} の「型番と版」の型番が {head_parts[0]} で、ファイル名と違う")
+        if not history:
+            problems.append(f"版: {path} の「履歴」に行が無い")
+            continue
+        last = history[-1][2:].split(" / ")[0].strip()
+        if last != head_parts[1]:
+            problems.append(
+                f"版: {path} の「型番と版」は {head_parts[1]}、「履歴」の最後の行は {last}"
+            )
+    return problems
+
+
+def check_history(repo, notes):
+    """canon/history.md の項目が「- YYYY-MM-DD: 」で始まり、日付順か。"""
+    problems = []
+    try:
+        lines = repo.text(HISTORY).splitlines()
+    except Unreadable as error:
+        return [f"正史: {error}"]
+    previous = None
+    for number, line in enumerate(lines, 1):
+        if not line.startswith("-"):
+            continue
+        match = _HISTORY_ITEM.match(line)
+        try:
+            date = datetime.date.fromisoformat(match.group(1)) if match else None
+        except ValueError:
+            date = None
+        if date is None:
+            problems.append(f"正史: {HISTORY} の {number} 行目が「- YYYY-MM-DD: 」で始まっていない")
+            continue
+        if previous and date < previous:
+            problems.append(
+                f"正史: {HISTORY} の {number} 行目の日付 {date} が、前の項目 {previous} より前"
+            )
+        previous = date
+    return problems
+
+
+def check_meetings(repo, notes):
+    """meetings/README.md の「記録」の一覧と、meetings/ の日付つきのファイルが同じか。"""
+    try:
+        body = section(repo.text(MEETINGS_README), "記録")
+    except Unreadable as error:
+        return [f"会議記録: {error}"]
+    if body is None:
+        return [f"会議記録: {MEETINGS_README} に「記録」の見出しが無い"]
+    listed = {
+        posixpath.normpath(posixpath.join("meetings", unquote(target.split("#")[0])))
+        for target in _LINK.findall("\n".join(body))
+        if not _SCHEME.match(target)
+    }
+    files = {f for f in repo.files if _MEETING_FILE.fullmatch(f)}
+    problems = [
+        f"会議記録: {path} が {MEETINGS_README} の「記録」に無い" for path in sorted(files - listed)
+    ]
+    problems += [
+        f"会議記録: {MEETINGS_README} の「記録」にある {path} が無い"
+        for path in sorted(listed - files)
+    ]
+    return problems
+
+
+def link_targets(text):
+    """Markdown の本文から、(行番号, リンク先) を返す。コードの中は見ない。"""
+    in_fence = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for target in _LINK.findall(_INLINE_CODE.sub("", line)):
+            yield number, target
+
+
+def check_links(repo, notes):
+    """追跡されている Markdown の、ファイルへの相対リンクが切れていないか。"""
+    problems = []
+    for path in repo.files:
+        if not path.endswith(".md"):
+            continue
+        try:
+            text = repo.text(path)
+        except Unreadable as error:
+            problems.append(f"リンク: {error}")
+            continue
+        for number, target in link_targets(text):
+            # http などのリンクと、見出しだけのリンクは対象外。
+            if _SCHEME.match(target) or target.startswith("#"):
+                continue
+            file_part = unquote(target.split("#")[0])
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), file_part))
+            if resolved == "." or repo.has(resolved) or repo.has_dir(resolved):
+                continue
+            problems.append(f"リンク: {path} の {number} 行目のリンク先 {target} が無い")
+    return problems
+
+
+def check_channels(repo, notes):
+    """ledger/channels.md の名前と、discord/config.example.json の channels のキーが同じか。"""
+    try:
+        listed = first_column(repo.text(CHANNELS).splitlines())
+        config = repo.json(DISCORD_CONFIG)
+    except Unreadable as error:
+        return [f"チャンネル: {error}"]
+    if listed is None:
+        return [f"チャンネル: {CHANNELS} に表が無い"]
+    channels = config.get("channels") if isinstance(config, dict) else None
+    if not isinstance(channels, dict):
+        return [f"チャンネル: {DISCORD_CONFIG} の channels の形が違う"]
+    problems = [
+        f"チャンネル: {name} が {DISCORD_CONFIG} の channels にあるが、{CHANNELS} に無い"
+        for name in sorted(set(channels) - set(listed))
+    ]
+    problems += [
+        f"チャンネル: {name} が {CHANNELS} にあるが、{DISCORD_CONFIG} の channels に無い"
+        for name in sorted(set(listed) - set(channels))
+    ]
+    return problems
+
+
+CHECKS = (
+    check_member_ids,
+    check_member_versions,
+    check_history,
+    check_meetings,
+    check_links,
+    check_channels,
+)
+
+
+def find_problems(root):
+    """(食い違いの一覧, 確かめなかったことの一覧) を返す。"""
+    repo = Repo(root)
+    problems, notes = [], []
+    for check in CHECKS:
+        problems += check(repo, notes)
+    return problems, notes
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.parse_args(argv)
+    try:
+        problems, notes = find_problems(ROOT)
+    except CheckError as error:
+        print(f"エラー: {error}", file=sys.stderr)
+        return 2
+    for note in notes:
+        print(f"確かめていない: {note}")
+    for problem in problems:
+        print(f"食い違い: {problem}")
+    if problems:
+        print(f"{len(problems)} 件の食い違いがあります。")
+        return 1
+    print("食い違いはありません。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -193,7 +193,7 @@ class Client:
         if remaining:
             raise DiscordError(
                 f"rate limit で、次に送れるまで {remaining:.0f} 秒あります。"
-                f"{MAX_WAIT_SECONDS:.0f} 秒を超える待ちなので、待たず、次のリクエストも送らずにやめました。"
+                "待たず、次のリクエストも送らずにやめました。"
             )
         url = API_BASE + path
         if params:
@@ -210,9 +210,11 @@ class Client:
             data = _parse_json(raw)
 
             if status == 429:
-                if attempt == MAX_RETRIES:
-                    break
                 wait = _retry_wait(data, response_headers)
+                if attempt == MAX_RETRIES:
+                    # 再試行はここでやめるが、最後の 429 の待ちも守る。期限の前に次のリクエストを送らせない。
+                    self._blocked_until = time.monotonic() + wait
+                    break
                 if wait > MAX_WAIT_SECONDS:
                     # 待たずにやめるが、同じ Client を使い続ける常駐の受信係が、期限の前に送り直さないようにする。
                     self._blocked_until = time.monotonic() + wait

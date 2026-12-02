@@ -440,13 +440,13 @@ class RateLimitTest(DiscordTestCase):
         self.assertEqual(len(discord.calls), 2)
         self.assertEqual(discord.posts(), [])
 
-    def blocked_client(self, first_response):
-        """長い待ちを求める応答を 1 回受けた Client と、時計を進める関数を返す。"""
+    def blocked_client(self, *responses):
+        """長い待ちを求める応答を受ける Client と、時計を進める関数を返す。"""
         clock = [1000.0]
         patcher = mock.patch.object(common.time, "monotonic", lambda: clock[0])
         patcher.start()
         self.addCleanup(patcher.stop)
-        discord = FakeDiscord(queued=[first_response])
+        discord = FakeDiscord(queued=responses)
         patcher = mock.patch.object(common, "http_send", discord)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -473,6 +473,26 @@ class RateLimitTest(DiscordTestCase):
         self.assertEqual(len(client.channel_messages(CHANNEL_ID, 1)), 1)
         self.assertEqual(len(discord.calls), 2)
         self.assertEqual(self.sleeps, [])
+
+    def test_records_long_retry_after_from_the_last_retry(self):
+        # 再試行を使い切った最後の 429 が 900 秒待てと言う。その待ちも、次に送ってよい時刻として覚える。
+        short = response(429, {"retry_after": 1})
+        last = response(429, {"retry_after": 900, "global": True})
+        client, discord, advance = self.blocked_client(*[short] * common.MAX_RETRIES, last)
+        with self.assertRaisesRegex(common.DiscordError, "再試行でやめました"):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), common.MAX_RETRIES + 1)
+        self.assertEqual(self.sleeps, [1.0] * common.MAX_RETRIES)
+        self.assertAlmostEqual(client.wait_seconds(), 900)
+
+        advance(10)
+        with self.assertRaisesRegex(common.DiscordError, "次に送れるまで"):
+            client.channel_messages(CHANNEL_ID, 1)
+        self.assertEqual(len(discord.calls), common.MAX_RETRIES + 1)
+
+        advance(891)
+        self.assertEqual(len(client.channel_messages(CHANNEL_ID, 1)), 1)
+        self.assertEqual(len(discord.calls), common.MAX_RETRIES + 2)
 
     def test_sends_again_after_long_reset_after_passes(self):
         # 成功の応答で残り 0・リセットまで 900 秒。期限までは送らず、過ぎたらまた送れる。

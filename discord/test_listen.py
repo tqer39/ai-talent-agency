@@ -584,13 +584,16 @@ class GuardTest(ListenTestCase):
 class LongRateLimitTest(ListenTestCase):
     """待ちが長すぎて待たなかった rate limit の後、常駐の受信係が期限まで送らず、過ぎたら再開する。"""
 
-    def check_holds_until_deadline(self, first_response, first_result):
+    def check_holds_until_deadline(self, *responses):
         self.start()
         listener, advance = self.resident()
         self.discord.add(post(20, OWNER_ID))
-        self.discord.queued.append(first_response)
-        self.assertEqual(listener.poll(), first_result)
+        self.discord.queued.extend(responses)
+        before = len(self.discord.calls)
+        self.assertFalse(listener.poll())
         sent = len(self.discord.calls)
+        # 長い待ちを受けたら、同じ回の次のチャンネルにも送らない。
+        self.assertEqual(sent - before, len(responses))
 
         # 既定の間隔（10 秒）で何回まわっても、期限の前は Discord に送らない。
         for _ in range(89):
@@ -606,11 +609,16 @@ class LongRateLimitTest(ListenTestCase):
         self.assertEqual(self.woken(), [BOTS["president"]])
 
     def test_long_retry_after_on_429(self):
-        self.check_holds_until_deadline(base.response(429, {"retry_after": 900}), False)
+        self.check_holds_until_deadline(base.response(429, {"retry_after": 900}))
+
+    def test_long_retry_after_on_the_last_retry(self):
+        short = base.response(429, {"retry_after": 1})
+        last = base.response(429, {"retry_after": 900, "global": True})
+        self.check_holds_until_deadline(*[short] * common.MAX_RETRIES, last)
 
     def test_long_reset_after_on_success(self):
         headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset-After": "900"}
-        self.check_holds_until_deadline(base.response(200, [], headers), False)
+        self.check_holds_until_deadline(base.response(200, [], headers))
 
 
 class SaveOrderTest(ListenTestCase):

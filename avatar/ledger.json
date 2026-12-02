@@ -1,0 +1,32 @@
+{
+  "members": {
+    "general-affairs": {
+      "command": "avatar/make",
+      "created_on": "2026-12-03",
+      "file": "avatar/provisional/general-affairs.png",
+      "kind": "provisional",
+      "sha256": "40d5d4cad4218c112f0a53aa7055fc65a528ac0a182c6e879958427b2ad44e44"
+    },
+    "president": {
+      "command": "avatar/make",
+      "created_on": "2026-12-03",
+      "file": "avatar/provisional/president.png",
+      "kind": "provisional",
+      "sha256": "02b0046a8fed104583cb52ef459043b7914c330184e5d510af6e1ed7ad30367d"
+    },
+    "producer": {
+      "command": "avatar/make",
+      "created_on": "2026-12-03",
+      "file": "avatar/provisional/producer.png",
+      "kind": "provisional",
+      "sha256": "0c12ae0f6f034c5d919d47dc46dc765003ebd6e51489c7cc28211ede7e38c423"
+    },
+    "talent-01": {
+      "command": "avatar/make",
+      "created_on": "2026-12-03",
+      "file": "avatar/provisional/talent-01.png",
+      "kind": "provisional",
+      "sha256": "5e3d14be0b3f55deef8e899f2d5583463bca8e5308a34183331c001b7294b856"
+    }
+  }
+}

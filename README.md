@@ -15,6 +15,7 @@ AI だけで組織がどこまで回るかを試し、過程を楽しむのが�
 | [`canon/`](canon/) | 物語の正史。日付順に書き足すだけで書き換えない |
 | [`meetings/`](meetings/) | 会議と決定の記録（実験の観察記録を兼ねる） |
 | [`discord/`](discord/) | Discord で発言する、読むための部品 |
+| [`keychain/`](keychain/) | 秘密情報を 1Password からキーチェーンに写す部品 |
 | [`docs/`](docs/) | 設計書 |
 
 ## 部品の順番

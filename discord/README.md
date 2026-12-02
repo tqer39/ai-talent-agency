@@ -24,13 +24,22 @@ Discord の開発者ポータルで、メンバー 1 人につき 1 つボット
 
 ### 2. トークンをキーチェーンに入れる
 
-メンバーごとに 1 回、次を実行する。`-w` を最後に置くと、トークンを画面に出さずに入力を求められる。
+トークンの正本は 1Password の保管庫に置き、キーチェーンには写しを入れる。`say` と `read` は、キーチェーンのサービス名 `ai-talent-agency-discord`、アカウント名がメンバーの識別子（`members/` のファイル名: `president`、`producer`、`talent-01`）の値を読む。
+
+1Password の保管庫にトークンを入れてから、次を実行する。保管庫の準備と、トークンを入れ替えるときの手順は [`keychain/`](../keychain/) にある。
+
+```sh
+keychain/sync
+keychain/sync --check
+```
+
+1Password を使わずに手で入れることもできる。メンバーごとに次を実行する。`-w` を最後に置くと、トークンを画面に出さずに入力を求められる。
 
 ```sh
 security add-generic-password -s ai-talent-agency-discord -a president -w
 ```
 
-`-a` にはメンバーの識別子（`members/` のファイル名: `president`、`producer`、`talent-01`）を入れる。入れ直すときは `-U` を足す。
+`-a` にはメンバーの識別子を入れる。入れ直すときは `-U` を足す。手で入れた値は、次の `keychain/sync` で 1Password の値に上書きされる。
 
 トークンは環境変数やファイルからは読まない。リポジトリ、チャット、コマンドの引数に書かない。
 

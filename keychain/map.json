@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "name": "discord-president",
+      "op_reference": "op://mujin-geinou/discord-president/credential",
+      "keychain_service": "ai-talent-agency-discord",
+      "keychain_account": "president"
+    },
+    {
+      "name": "discord-producer",
+      "op_reference": "op://mujin-geinou/discord-producer/credential",
+      "keychain_service": "ai-talent-agency-discord",
+      "keychain_account": "producer"
+    },
+    {
+      "name": "discord-talent-01",
+      "op_reference": "op://mujin-geinou/discord-talent-01/credential",
+      "keychain_service": "ai-talent-agency-discord",
+      "keychain_account": "talent-01"
+    }
+  ]
+}

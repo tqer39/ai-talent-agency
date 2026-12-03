@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""チャンネルの直近の会話を、古い順に「時刻 発言者: 本文」で表示する。時刻は日本時間。"""
+"""チャンネルかスレッドの直近の会話を、古い順に「時刻 発言者: 本文」で表示する。時刻は日本時間。
+
+--threads でチャンネルのスレッドの一覧を、--thread <名前か ID> でスレッドの中の会話を表示する。
+"""
 
 import argparse
 import sys
@@ -20,8 +23,7 @@ def limit_value(value):
 
 
 def format_message(message):
-    # オーナーが読む時刻なので、実行環境のタイムゾーンによらず日本時間で表示する。
-    time = common.sent_at(message).astimezone(common.JST).strftime("%Y-%m-%d %H:%M")
+    time = common.format_time(common.sent_at(message))
     author = message.get("author", {})
     name = common.visible(str(author.get("global_name") or author.get("username") or "（不明）"))
     # 本文の 2 行目以降は字下げし、「時刻 発言者:」で始まる行を本文で偽装できないようにする。
@@ -29,19 +31,59 @@ def format_message(message):
     return f"{time} {name}: {content.replace(chr(10), chr(10) + '    ')}"
 
 
+def format_thread(thread):
+    # 名前は Discord から来る外部の入力で、空白も入る。行の最後に置いて、ほかの欄を偽装できないようにする。
+    return (
+        f"{thread['id']}  最後の発言 {common.format_time(common.last_activity(thread))}  "
+        f"{common.thread_status(thread)}  {common.visible(thread['name'])}"
+    )
+
+
+def print_threads(client, channel):
+    threads = sorted(client.threads(channel), key=common.last_activity, reverse=True)
+    if not threads:
+        print("スレッドはありません。")
+    for thread in threads:
+        print(format_thread(thread))
+
+
+def print_thread(client, channel, spec, limit):
+    thread = client.find_thread(channel, spec)
+    print(f"スレッド ID {thread['id']}（{common.thread_status(thread)}）: {common.visible(thread['name'])}")
+    # スレッドの元になった発言は、スレッドの中ではなくチャンネルの直下にある。ID はスレッドと同じ。
+    try:
+        print(format_message(client.request("GET", f"/channels/{channel}/messages/{thread['id']}")))
+    except common.DiscordError as error:
+        if error.status != 404:
+            raise
+        print("（スレッドの元になった発言はありません）")
+    for message in reversed(client.channel_messages(thread["id"], limit)):
+        # スレッドの先頭に Discord が置く印（元の発言への参照）は、本文を持たない。
+        if message.get("type") != common.THREAD_STARTER_MESSAGE:
+            print(format_message(message))
+
+
 def run(args):
     common.check_member(args.member)
     config = common.load_config()
     channel = common.channel_id(config, args.channel)
     client = common.Client(common.get_token(args.member))
-    for message in reversed(client.channel_messages(channel, args.limit)):
-        print(format_message(message))
+    if args.threads:
+        print_threads(client, channel)
+    elif args.thread is not None:
+        print_thread(client, channel, args.thread, args.limit)
+    else:
+        for message in reversed(client.channel_messages(channel, args.limit)):
+            print(format_message(message))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--as", dest="member", required=True, help="members/ のファイル名（例: producer）")
     parser.add_argument("--channel", required=True, help="設定ファイルにあるチャンネル名（例: 会議室）")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--threads", action="store_true", help="チャンネルのスレッドの一覧を表示する")
+    target.add_argument("--thread", metavar="名前か ID", help="スレッドの中の会話を表示する。数字だけなら ID として扱う")
     parser.add_argument(
         "--limit",
         type=limit_value,

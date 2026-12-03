@@ -1,5 +1,6 @@
-"""say と read が共有する部品: 設定、トークンの取得、HTTP。"""
+"""say、read、listen が共有する部品: 設定、トークンの取得、HTTP、スレッド。"""
 
+import contextlib
 import http.client
 import json
 import math
@@ -29,6 +30,16 @@ HTTP_TIMEOUT_SECONDS = 30
 MAX_PAGE_SIZE = 100
 # 回数だけの上限だと 1 通に詰め込み、会話ではなく報告の交換になった。1 通を短くして、やり取りにする。
 DEFAULT_SAY_MAX_CHARS = 300
+# 会話をスレッドの中でするチャンネル（2026-12-03、オーナーの決定）。設定の thread_channels で変えられる。
+DEFAULT_THREAD_CHANNELS = ("会議室",)
+# チャンネルの種類と発言の種類（Discord の番号）。
+PUBLIC_THREAD = 11
+THREAD_STARTER_MESSAGE = 21
+THREAD_NAME_MAX_LENGTH = 100
+# 「この発言にはすでにスレッドがある」を表す Discord のエラーコード。
+THREAD_ALREADY_EXISTS = 160004
+# Discord の ID（snowflake）の上位ビットは、この時刻からのミリ秒。
+DISCORD_EPOCH_MS = 1420070400000
 
 DISCORD_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = DISCORD_DIR / "config.local.json"
@@ -41,7 +52,36 @@ JST = timezone(timedelta(hours=9), "JST")
 
 
 class DiscordError(Exception):
-    """利用者にそのまま見せるエラー。トークンを含めない。"""
+    """利用者にそのまま見せるエラー。トークンを含めない。
+
+    status は HTTP のステータス、code は Discord のエラーコード（Discord の応答から来たときだけ）。
+    """
+
+    def __init__(self, message, status=None, code=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+@contextlib.contextmanager
+def needs(action, *permissions):
+    """Discord が権限の不足（HTTP 403）で断ったとき、その操作に要る権限の名前を添える。
+
+    Discord の応答は、足りない権限の名前を教えない。操作ごとに要る権限を、こちらで添える。
+    """
+    try:
+        yield
+    except DiscordError as error:
+        if error.status != 403:
+            raise
+        names = "、".join(f"「{permission}」" for permission in permissions)
+        raise DiscordError(
+            f"{action}権限が足りません（{error}）。"
+            f"サーバーの設定で、ボットに{names}の権限があるかを確かめてください。"
+            "要る権限の一覧は discord/README.md にあります。",
+            error.status,
+            error.code,
+        ) from None
 
 
 def check_member(member):
@@ -75,6 +115,14 @@ def say_max_chars(config):
     if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
         raise DiscordError("設定ファイルの say_max_chars は 1 以上の整数にしてください。")
     return limit
+
+
+def thread_channels(config):
+    """会話をスレッドの中でするチャンネルの名前。say と listen が同じ値を使う。"""
+    names = config.get("thread_channels", list(DEFAULT_THREAD_CHANNELS))
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise DiscordError("設定ファイルの thread_channels は、チャンネル名の一覧にしてください。")
+    return names
 
 
 def channel_id(config, name):
@@ -196,7 +244,9 @@ class Client:
             return self._request(method, path, params, payload)
         except DiscordError as error:
             # Discord の応答や接続エラーの文面にトークンが混ざっていても、表示しない。
-            raise DiscordError(str(error).replace(self._token, "（トークン）")) from None
+            raise DiscordError(
+                str(error).replace(self._token, "（トークン）"), error.status, error.code
+            ) from None
 
     def _request(self, method, path, params, payload):
         remaining = self.wait_seconds()
@@ -250,7 +300,10 @@ class Client:
                 )
             if status >= 400:
                 message = data.get("message", "") if isinstance(data, dict) else ""
-                raise DiscordError(f"Discord がエラーを返しました: HTTP {status} {message}".rstrip())
+                code = data.get("code") if isinstance(data, dict) else None
+                raise DiscordError(
+                    f"Discord がエラーを返しました: HTTP {status} {message}".rstrip(), status, code
+                )
             return data
 
         raise DiscordError(
@@ -267,7 +320,135 @@ class Client:
             params["before"] = before
         if after:
             params["after"] = after
-        return self.request("GET", f"/channels/{channel}/messages", params=params)
+        with needs("発言を読む", "チャンネルを見る", "メッセージ履歴を読む"):
+            return self.request("GET", f"/channels/{channel}/messages", params=params)
+
+    def guild_of(self, channel):
+        """チャンネルのあるサーバーの ID を返す。進行中のスレッドの一覧は、サーバーごとにしか取れない。"""
+        with needs("チャンネルを見る", "チャンネルを見る"):
+            info = self.request("GET", f"/channels/{channel}")
+        guild = info.get("guild_id") if isinstance(info, dict) else None
+        if not is_id(guild):
+            raise DiscordError("チャンネルのあるサーバーが分かりませんでした。")
+        return guild
+
+    def active_threads(self, guild):
+        """サーバーの進行中（アーカイブされていない）の公開スレッドを、1 回のリクエストで返す。"""
+        with needs("スレッドの一覧を読む", "チャンネルを見る"):
+            data = self.request("GET", f"/guilds/{guild}/threads/active")
+        return _threads_in(data)
+
+    def archived_threads(self, channel, since=None):
+        """チャンネルのアーカイブ済みの公開スレッドを返す。since より前にアーカイブされたものは取らない。
+
+        Discord は、アーカイブされた時刻の新しい順に返す。
+        """
+        threads = []
+        before = None
+        while True:
+            params = {"limit": MAX_PAGE_SIZE}
+            if before:
+                params["before"] = before
+            with needs("アーカイブ済みのスレッドの一覧を読む", "チャンネルを見る", "メッセージ履歴を読む"):
+                data = self.request("GET", f"/channels/{channel}/threads/archived/public", params=params)
+            page = _threads_in(data)
+            for thread in page:
+                archived = _archived_at(thread)
+                if since and archived and archived < since:
+                    return threads
+                threads.append(thread)
+            before = page[-1]["thread_metadata"].get("archive_timestamp") if page else None
+            if not data.get("has_more") or not isinstance(before, str):
+                return threads
+
+    def threads(self, channel, archived_since=None):
+        """チャンネルの公開スレッドを、進行中、アーカイブ済みの順に返す。"""
+        active = [
+            thread
+            for thread in self.active_threads(self.guild_of(channel))
+            if thread.get("parent_id") == channel
+        ]
+        return active + self.archived_threads(channel, archived_since)
+
+    def find_thread(self, channel, spec):
+        """名前か ID で、チャンネルのスレッドを 1 つ選ぶ。数字だけの指定は ID として扱う。"""
+        if is_id(spec):
+            try:
+                with needs("スレッドを見る", "チャンネルを見る"):
+                    thread = self.request("GET", f"/channels/{spec}")
+            except DiscordError as error:
+                if error.status != 404:
+                    raise
+                raise DiscordError(f"ID {spec} のスレッドはありません。") from None
+            if not _is_thread(thread) or thread.get("parent_id") != channel:
+                raise DiscordError(f"ID {spec} は、このチャンネルのスレッドではありません。")
+            return thread
+        matches = [thread for thread in self.threads(channel) if thread["name"] == spec]
+        if not matches:
+            raise DiscordError(
+                f"「{spec}」という名前のスレッドはありません。"
+                "スレッドの一覧は discord/read の --threads で見られます。"
+            )
+        if len(matches) > 1:
+            candidates = "、".join(
+                f"ID {thread['id']}（{thread_status(thread)}、最後の発言 {format_time(last_activity(thread))}）"
+                for thread in matches
+            )
+            raise DiscordError(
+                f"「{spec}」という名前のスレッドが {len(matches)} つあります。"
+                f"どれか分からないので、何もしませんでした。ID で指定してください。候補: {candidates}"
+            )
+        return matches[0]
+
+
+def is_id(value):
+    # isdecimal だけだと全角の数字も通り、URL に入れられない。
+    return isinstance(value, str) and value.isascii() and value.isdecimal()
+
+
+def _is_thread(thread):
+    """公開スレッドとして扱える形か。非公開スレッドやフォーラムの投稿は扱わない。"""
+    return (
+        isinstance(thread, dict)
+        and thread.get("type") == PUBLIC_THREAD
+        and is_id(thread.get("id"))
+        and isinstance(thread.get("name"), str)
+        and isinstance(thread.get("thread_metadata"), dict)
+    )
+
+
+def _threads_in(data):
+    threads = data.get("threads") if isinstance(data, dict) else None
+    if not isinstance(threads, list):
+        raise DiscordError("スレッドの一覧を読めませんでした。")
+    return [thread for thread in threads if _is_thread(thread)]
+
+
+def _archived_at(thread):
+    try:
+        return datetime.fromisoformat(thread["thread_metadata"]["archive_timestamp"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def snowflake_time(value):
+    """Discord の ID から、それが作られた時刻を得る。"""
+    return datetime.fromtimestamp(((int(value) >> 22) + DISCORD_EPOCH_MS) / 1000, timezone.utc)
+
+
+def last_activity(thread):
+    """スレッドの最後の発言の時刻。発言がまだ無ければ、スレッドの元になった発言の時刻。"""
+    last = thread.get("last_message_id")
+    return snowflake_time(last if is_id(last) else thread["id"])
+
+
+def thread_status(thread):
+    return "アーカイブ済み" if thread["thread_metadata"].get("archived") else "進行中"
+
+
+def format_time(moment):
+    # オーナーが読む時刻なので、実行環境のタイムゾーンによらず日本時間で表示する。
+    return moment.astimezone(JST).strftime("%Y-%m-%d %H:%M")
 
 
 def sent_at(message):

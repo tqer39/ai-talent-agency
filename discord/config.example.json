@@ -5,6 +5,7 @@
   },
   "say_limit": 10,
   "say_max_chars": 300,
+  "thread_channels": ["会議室"],
   "listen": {
     "watcher": "president",
     "interval_seconds": 10,

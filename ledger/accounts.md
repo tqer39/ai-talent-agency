@@ -2,7 +2,7 @@
 
 メンバーのアカウントに、いま何を設定しているかの台帳。1 行は、1 人の 1 つのサービス。書き方は [台帳](README.md) にある。
 
-アイコンはここに書かない。正本は `avatar/ledger.json`。
+アイコンはここに書かない。正本は [`avatar/ledger.json`](../avatar/ledger.json)（説明は [`avatar/`](../avatar/README.md)）。
 
 実際の設定は、まだ確かめていない。分からない欄は「未確認」と書いてある。
 

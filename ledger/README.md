@@ -117,7 +117,7 @@
 | メンバーがいま持っているもの、版、履歴 | [`members/`](../members/) |
 | 会議で決まったこと | [`meetings/`](../meetings/) |
 | 物語の出来事 | [`canon/history.md`](../canon/history.md) |
-| アイコン（どの画像を、いつ作ったか） | `avatar/ledger.json` |
+| アイコン（どの画像を、いつ作ったか） | [`avatar/ledger.json`](../avatar/ledger.json)（説明は [`avatar/README.md`](../avatar/README.md)） |
 | 秘密情報の値 | 1Password の保管庫。対応表は [`keychain/map.json`](../keychain/map.json) |
 | チャンネルの ID、サーバーの ID | Git に入れない `discord/config.local.json` |
 | 道具の回数の上限 | [`discord/README.md`](../discord/README.md)、[`keychain/README.md`](../keychain/README.md) |
@@ -163,7 +163,7 @@ symlink はたどらない。追跡されているパスでも、それ自身か
 食い違いはありません。
 ```
 
-`avatar/ledger.json` が無いあいだは、その 1 項目だけを「確かめていない」と表示して、食い違いには数えない。
+`avatar/ledger.json` が無いときは、その 1 項目だけを「確かめていない」と表示して、食い違いには数えない。
 
 終了コードは、そろっていれば 0、食い違いが 1 件でもあれば 1、`git` が動かないなどで確かめられなかったときは 2。
 

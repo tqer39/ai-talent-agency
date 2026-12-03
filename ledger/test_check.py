@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -86,6 +87,12 @@ def good_files():
 
 class CheckTest(unittest.TestCase):
     def setUp(self):
+        # フックの中などで GIT_DIR や GIT_INDEX_FILE が渡されていると、
+        # 一時フォルダではなく呼び出し元のリポジトリを触ってしまうので、外す。
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -182,6 +189,17 @@ class CheckTest(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("git ls-files", stderr.getvalue())
 
+    def test_main_returns_two_when_git_cannot_run(self):
+        stderr = io.StringIO()
+        with mock.patch.object(check, "ROOT", self.root), contextlib.redirect_stderr(stderr):
+            with mock.patch.object(check.subprocess, "run", side_effect=PermissionError("denied")):
+                code = check.main([])
+        self.assertEqual(code, 2)
+        self.assertIn("PermissionError", stderr.getvalue())
+
+    def test_inherited_git_environment_is_not_used(self):
+        self.assertFalse([name for name in os.environ if name.startswith("GIT_")])
+
     # 型番
 
     def test_member_missing_from_keychain_map(self):
@@ -237,6 +255,16 @@ class CheckTest(unittest.TestCase):
     def test_unexpected_json_shape_is_a_problem(self):
         self.write("avatar/ledger.json", json.dumps({"alpha": {}}))
         self.assert_one("型番", "avatar/ledger.json", "形が違う")
+
+    def test_non_string_member_ids_are_a_problem(self):
+        config = {"channels": {"会議室": "0", "一般": "0"}, "listen": {"orca_bots": ["retired-bot", None]}}
+        self.write("discord/config.example.json", json.dumps(config, ensure_ascii=False))
+        self.assert_one("型番", "listen.orca_bots", "形が違う")
+
+    def test_missing_avatar_ledger_link_is_not_a_problem(self):
+        self.remove("avatar/ledger.json")
+        self.write("company/rules.md", "[アイコンの台帳](../avatar/ledger.json)\n")
+        self.assertEqual(self.problems(), [])
 
     # 版
 
@@ -332,6 +360,31 @@ class CheckTest(unittest.TestCase):
         self.symlink("company/attachment.txt", self.outside("添付\n"))
         self.write("company/rules.md", "[添付](attachment.txt)\n")
         self.assert_one("リンク", "attachment.txt")
+
+    def test_broken_link_with_title(self):
+        self.write("company/rules.md", "[無い](none.md \"題\") [ある](../README.md '題') [無い](<none2.md>)\n")
+        problems = self.problems()
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("none.md", problems[0])
+        self.assertIn("none2.md", problems[1])
+
+    def test_listed_meeting_link_with_title(self):
+        self.write(
+            "meetings/README.md",
+            "# 会議記録\n\n## 記録\n\n- [2026-01-01 最初の会議](2026-01-01-first.md \"最初\")\n",
+        )
+        self.assertEqual(self.problems(), [])
+
+    def test_shorter_fence_does_not_close_longer_fence(self):
+        self.write(
+            "company/rules.md",
+            "````markdown\n```text\n[コード](none.md)\n```\n[コード](none.md)\n````\n[無い](after.md)\n",
+        )
+        self.assert_one("リンク", "7 行目", "after.md")
+
+    def test_different_fence_character_does_not_close_fence(self):
+        self.write("company/rules.md", "```text\n~~~\n[コード](none.md)\n```\n[無い](after.md)\n")
+        self.assert_one("リンク", "5 行目", "after.md")
 
     # symlink
 

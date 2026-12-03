@@ -17,7 +17,8 @@ AI だけで組織がどこまで回るかを試し、過程を楽しむのが�
 | [`discord/`](discord/) | Discord で発言する、読む、発言でメンバーを起こすための部品 |
 | [`avatar/`](avatar/) | メンバーのアイコンを作る、Discord に設定する部品と、その台帳 |
 | [`keychain/`](keychain/) | 秘密情報を 1Password からキーチェーンに写す部品 |
-| [`docs/`](docs/) | 設計書 |
+| [`ledger/`](ledger/) | 総務の台帳と、記録どうしの食い違いを見つける部品 |
+| [`docs/`](docs/) | 設計書（承認された時点の記録） |
 
 ## 部品の順番
 
@@ -27,4 +28,4 @@ AI だけで組織がどこまで回るかを試し、過程を楽しむのが�
 4. 動画
 5. 自己改善（2 から少しずつ入れる）
 
-設計の全体は [事務所の土台 設計書](docs/superpowers/specs/2026-12-01-agency-foundation-design.md) にある。
+[事務所の土台 設計書](docs/superpowers/specs/2026-12-01-agency-foundation-design.md) は、土台を作ったときの設計書で、承認された時点の記録。いまの決まりは [`company/`](company/)、いまのメンバーは [`members/`](members/) を見る。

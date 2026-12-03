@@ -118,10 +118,12 @@ def recent_posts_in_channel_and_threads(client, channel, user_id, since):
     return times
 
 
-def round_up_to_minute(moment):
-    """表示は分までなので、切り上げる。切り捨てると、表示した時刻にはまだ送れない。"""
-    floor = moment.replace(second=0, microsecond=0)
-    return floor if floor == moment else floor + timedelta(minutes=1)
+def next_minute_after(moment):
+    """moment より後の、最初の分ちょうどの時刻。案内は分までなので、この時刻を表示する。
+
+    30 分ちょうどの発言はまだ数えるので、moment が分ちょうどでも、その分にはまだ送れない。
+    """
+    return moment.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
 
 def limit_reached_message(member, channel_name, times, limit, now):
@@ -130,13 +132,13 @@ def limit_reached_message(member, channel_name, times, limit, now):
     断られたのに通ったつもりで次へ進まないよう、届いていないことも書く。
     """
     # 古いほうから (数 - 上限 + 1) 通が 30 分の外に出ると、上限を下回る。
-    allowed = sorted(times)[len(times) - limit] + SAY_LIMIT_WINDOW
+    allowed = next_minute_after(sorted(times)[len(times) - limit] + SAY_LIMIT_WINDOW)
     minutes = int(SAY_LIMIT_WINDOW.total_seconds() // 60)
-    wait = max(1, -((now - allowed) // timedelta(minutes=1)))
+    wait = -((now - allowed) // timedelta(minutes=1))
     return (
         f"発言数の上限です。「{member}」は「{channel_name}」とそのスレッドで"
         f"直近 {minutes} 分に {len(times)} 通発言しています（上限 {limit} 通）。投稿しませんでした。"
-        f"この発言は届いていません。次の 1 通を送れるのは {common.format_time(round_up_to_minute(allowed))} 以降です"
+        f"この発言は届いていません。次の 1 通を送れるのは {common.format_time(allowed)} 以降です"
         f"（あと約 {wait} 分）。"
     )
 

@@ -348,8 +348,7 @@ class SayTest(DiscordTestCase):
         self.assertIn("直近 30 分に 10 通発言しています（上限 10 通）", stderr)
         # いちばん古い 1 通（10 分前）が 30 分の外に出れば、次の 1 通を送れる。
         allowed = common.sent_at(history[-1]) + timedelta(minutes=30)
-        self.assertIn(f"次の 1 通を送れるのは {common.format_time(say.round_up_to_minute(allowed))} 以降", stderr)
-        self.assertIn("あと約 20 分", stderr)
+        self.assertIn(f"次の 1 通を送れるのは {common.format_time(say.next_minute_after(allowed))} 以降", stderr)
         self.assertIn("この発言は届いていません", stderr)
 
     def test_next_allowed_time_when_already_over_the_limit(self):
@@ -361,13 +360,48 @@ class SayTest(DiscordTestCase):
 
         self.assertNotEqual(code, 0)
         self.assertIn("3 通発言しています（上限 2 通）", stderr)
-        self.assertIn("あと約 20 分", stderr)
+        allowed = common.sent_at(history[1]) + timedelta(minutes=30)
+        self.assertIn(f"次の 1 通を送れるのは {common.format_time(say.next_minute_after(allowed))} 以降", stderr)
 
     def test_next_allowed_time_is_never_shown_earlier_than_it_is(self):
         moment = datetime(2026, 12, 3, 3, 30, 7, tzinfo=timezone.utc)
-        self.assertEqual(say.round_up_to_minute(moment), datetime(2026, 12, 3, 3, 31, tzinfo=timezone.utc))
+        self.assertEqual(say.next_minute_after(moment), datetime(2026, 12, 3, 3, 31, tzinfo=timezone.utc))
+        # 30 分ちょうどの発言はまだ数えるので、秒が 0 でも、その分ではなく次の分を案内する。
         on_the_minute = datetime(2026, 12, 3, 3, 30, tzinfo=timezone.utc)
-        self.assertEqual(say.round_up_to_minute(on_the_minute), on_the_minute)
+        self.assertEqual(say.next_minute_after(on_the_minute), datetime(2026, 12, 3, 3, 31, tzinfo=timezone.utc))
+
+    def say_at(self, now, discord):
+        """時計を now に止めて say を走らせる。"""
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        with mock.patch.object(say, "datetime", Clock):
+            return self.run_command(say, self.ARGV, discord)
+
+    def test_post_passes_at_exactly_the_announced_time(self):
+        # 23:40 JST に、1〜10 分前の 10 通。いちばん古い 1 通は 23:30:00 ちょうど。
+        now = datetime(2026, 12, 3, 14, 40, tzinfo=timezone.utc)
+        history = [message(i, BOT_ID, "社長", "発言", minutes_ago=0) for i in range(1, 11)]
+        for index, item in enumerate(history, start=1):
+            item["timestamp"] = (now - timedelta(minutes=index)).isoformat()
+        discord = FakeDiscord(history)
+
+        code, _, stderr = self.say_at(now, discord)
+        self.assertNotEqual(code, 0)
+        self.assertIn("次の 1 通を送れるのは 2026-12-04 00:01 以降です（あと約 21 分）", stderr)
+
+        # 30 分ちょうど（00:00:00）は、既存の判定どおり、まだ断る。
+        code, _, _ = self.say_at(datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc), discord)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(discord.posts(), [])
+
+        # 案内した時刻ちょうど（00:01:00）に試すと通る。
+        code, _, stderr = self.say_at(datetime(2026, 12, 3, 15, 1, tzinfo=timezone.utc), discord)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(discord.posts()), 1)
 
     def test_say_limit_ignores_old_and_other_members_posts(self):
         history = [message(i, BOT_ID, "社長", "発言", minutes_ago=i) for i in range(1, 10)]

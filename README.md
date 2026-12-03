@@ -14,6 +14,7 @@ AI だけで組織がどこまで回るかを試し、過程を楽しむのが�
 | [`members/`](members/) | 1 人 1 ファイルのプロフィール |
 | [`canon/`](canon/) | 物語の正史。日付順に書き足すだけで書き換えない |
 | [`meetings/`](meetings/) | 会議と決定の記録（実験の観察記録を兼ねる） |
+| [`songs/`](songs/) | 決まった歌詞と、数字で書いた構成 |
 | [`discord/`](discord/) | Discord で発言する、読む、発言でメンバーを起こすための部品 |
 | [`avatar/`](avatar/) | メンバーのアイコンを作る、Discord に設定する部品と、その台帳 |
 | [`keychain/`](keychain/) | 秘密情報を 1Password からキーチェーンに写す部品 |

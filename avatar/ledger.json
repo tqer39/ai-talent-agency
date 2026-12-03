@@ -3,29 +3,37 @@
     "general-affairs": {
       "command": "avatar/make",
       "created_on": "2026-12-03",
+      "discord_avatar": "d9fd1a3ee1af8388d54d2675c96db7fd",
       "file": "avatar/provisional/general-affairs.png",
       "kind": "provisional",
+      "set_at": "2026-12-03T07:38:55+09:00",
       "sha256": "40d5d4cad4218c112f0a53aa7055fc65a528ac0a182c6e879958427b2ad44e44"
     },
     "president": {
       "command": "avatar/make",
       "created_on": "2026-12-03",
+      "discord_avatar": "1f49880966c758ee1565faa8f45784f2",
       "file": "avatar/provisional/president.png",
       "kind": "provisional",
+      "set_at": "2026-12-03T07:38:48+09:00",
       "sha256": "02b0046a8fed104583cb52ef459043b7914c330184e5d510af6e1ed7ad30367d"
     },
     "producer": {
       "command": "avatar/make",
       "created_on": "2026-12-03",
+      "discord_avatar": "788e58aea3e36bf352ab33fe3017112f",
       "file": "avatar/provisional/producer.png",
       "kind": "provisional",
+      "set_at": "2026-12-03T07:38:50+09:00",
       "sha256": "0c12ae0f6f034c5d919d47dc46dc765003ebd6e51489c7cc28211ede7e38c423"
     },
     "talent-01": {
       "command": "avatar/make",
       "created_on": "2026-12-03",
+      "discord_avatar": "895824933ae416b91f990f66e1fc9e4a",
       "file": "avatar/provisional/talent-01.png",
       "kind": "provisional",
+      "set_at": "2026-12-03T07:38:52+09:00",
       "sha256": "5e3d14be0b3f55deef8e899f2d5583463bca8e5308a34183331c001b7294b856"
     }
   }

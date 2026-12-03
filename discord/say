@@ -104,18 +104,43 @@ def check_mode(args, config):
         )
 
 
-def count_recent_in_channel_and_threads(client, channel, user_id, since):
-    """チャンネルの直下と、その下のすべてのスレッドを合わせて数える。
+def recent_posts_in_channel_and_threads(client, channel, user_id, since):
+    """チャンネルの直下と、その下のすべてのスレッドを合わせて、発言の時刻を集める。
 
     スレッドごとに数えると、スレッドを増やせば上限をすり抜けられる。
     """
-    count = count_recent_posts(client, channel, user_id, since)
+    times = recent_post_times(client, channel, user_id, since)
     # since より前にアーカイブされたスレッドには、since 以降の発言が無い（発言するとアーカイブが解ける）。
     for thread in client.threads(channel, archived_since=since):
         # 最後の発言が since より前のスレッドは、読まなくても 0 通と分かる。
         if common.last_activity(thread) >= since:
-            count += count_recent_posts(client, thread["id"], user_id, since, may_be_empty=True)
-    return count
+            times += recent_post_times(client, thread["id"], user_id, since, may_be_empty=True)
+    return times
+
+
+def next_minute_after(moment):
+    """moment より後の、最初の分ちょうどの時刻。案内は分までなので、この時刻を表示する。
+
+    30 分ちょうどの発言はまだ数えるので、moment が分ちょうどでも、その分にはまだ送れない。
+    """
+    return moment.replace(second=0, microsecond=0) + timedelta(minutes=1)
+
+
+def limit_reached_message(member, channel_name, times, limit, now):
+    """上限で断るときの文面。数えた数と、次の 1 通を送れる時刻を出す。
+
+    断られたのに通ったつもりで次へ進まないよう、届いていないことも書く。
+    """
+    # 古いほうから (数 - 上限 + 1) 通が 30 分の外に出ると、上限を下回る。
+    allowed = next_minute_after(sorted(times)[len(times) - limit] + SAY_LIMIT_WINDOW)
+    minutes = int(SAY_LIMIT_WINDOW.total_seconds() // 60)
+    wait = -((now - allowed) // timedelta(minutes=1))
+    return (
+        f"発言数の上限です。「{member}」は「{channel_name}」とそのスレッドで"
+        f"直近 {minutes} 分に {len(times)} 通発言しています（上限 {limit} 通）。投稿しませんでした。"
+        f"この発言は届いていません。次の 1 通を送れるのは {common.format_time(allowed)} 以降です"
+        f"（あと約 {wait} 分）。"
+    )
 
 
 def find_source(client, channel, channel_name, message_id):
@@ -200,9 +225,9 @@ def thread_label(thread):
     return f"スレッド「{common.visible(str(thread.get('name', '')))}」（スレッド ID {common.visible(str(thread['id']))}）"
 
 
-def count_recent_posts(client, channel, user_id, since, may_be_empty=False):
-    """since 以降にこのボットがチャンネル（かスレッド）へ投稿した数を、履歴から数える。"""
-    count = 0
+def recent_post_times(client, channel, user_id, since, may_be_empty=False):
+    """since 以降にこのボットがチャンネル（かスレッド）へ投稿した発言の時刻を、履歴から集める。"""
+    times = []
     before = None
     while True:
         messages = client.channel_messages(channel, common.MAX_PAGE_SIZE, before)
@@ -218,15 +243,15 @@ def count_recent_posts(client, channel, user_id, since, may_be_empty=False):
             )
         for message in messages:
             if common.sent_at(message) < since:
-                return count
+                return times
             # スレッドの先頭に Discord が置く印（元の発言への参照）は、発言に数えない。
             if (
                 message.get("author", {}).get("id") == user_id
                 and message.get("type") != common.THREAD_STARTER_MESSAGE
             ):
-                count += 1
+                times.append(common.sent_at(message))
         if len(messages) < common.MAX_PAGE_SIZE:
-            return count
+            return times
         before = messages[-1]["id"]
 
 
@@ -248,14 +273,10 @@ def run(args):
             find_source(client, channel, args.channel, args.reply_to) if args.reply_to is not None else None
         )
 
-        since = datetime.now(timezone.utc) - SAY_LIMIT_WINDOW
-        count = count_recent_in_channel_and_threads(client, channel, user_id, since)
-        if count >= limit:
-            minutes = int(SAY_LIMIT_WINDOW.total_seconds() // 60)
-            raise common.DiscordError(
-                f"発言数の上限です。「{args.member}」は「{args.channel}」とそのスレッドで"
-                f"直近 {minutes} 分に {count} 通発言しています（上限 {limit} 通）。投稿しませんでした。"
-            )
+        now = datetime.now(timezone.utc)
+        times = recent_posts_in_channel_and_threads(client, channel, user_id, now - SAY_LIMIT_WINDOW)
+        if len(times) >= limit:
+            raise common.DiscordError(limit_reached_message(args.member, args.channel, times, limit, now))
 
         created = False
         if args.new_thread is not None:

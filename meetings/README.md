@@ -12,6 +12,7 @@
 - [2026-12-03 広報の役割の話し合い](2026-12-03-pr-role-meeting.md)
 - [2026-12-03 talent-01 の方向性と方法の話し合い](2026-12-03-talent-01-direction-meeting.md)
 - [2026-12-03 サビを 3 つから 1 つに選ぶ話し合い](2026-12-03-chorus-selection-meeting.md)
+- [2026-12-03 曲と歌声を作る手段を選ぶ条件の話し合い](2026-12-03-tool-conditions-meeting.md)
 
 ## 書き方
 

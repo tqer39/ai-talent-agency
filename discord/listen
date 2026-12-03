@@ -45,6 +45,11 @@ def now():
     return datetime.now(common.JST)
 
 
+def start_position():
+    """いまの時刻に当たる位置（Discord の ID は時刻から作られる）。テストではこの関数を差し替える。"""
+    return str((int(now().timestamp() * 1000) - common.DISCORD_EPOCH_MS) << 22)
+
+
 def orca_send(bot, subject, body):
     """Orca の CLI でボットに 1 通送る。テストではこの関数を差し替える。"""
     command = [
@@ -156,9 +161,12 @@ def single_instance():
 
 
 def load_state():
-    """読んだ位置と、起こした時刻の記録を読む。無いか壊れていれば、初回として扱う。"""
+    """読んだ位置と、起こした時刻の記録を読む。無いか壊れていれば、初回として扱う。
+
+    since は、見張りを始めた時刻に当たる位置。記録に無ければ None で、Listener がいまの時刻を入れる。
+    """
     path = STATE_DIR / STATE_NAME
-    empty = {"positions": {}, "wakes": {}}
+    empty = {"positions": {}, "wakes": {}, "since": None}
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -179,7 +187,8 @@ def load_state():
         # 過去の発言で起こさないほうへ倒す: 位置が分からないときは、いまから後だけを対象にする。
         print(f"{path} を読めないので、初回として扱います。", file=sys.stderr)
         return empty
-    return {"positions": positions, "wakes": wakes}
+    since = state.get("since")
+    return {"positions": positions, "wakes": wakes, "since": since if common.is_id(since) else None}
 
 
 def save_state(state):
@@ -209,6 +218,10 @@ class Listener:
         self.guilds = {}  # チャンネル ID → サーバー ID（起動のあいだ変わらないので、1 回だけ聞く）
         # 前にスレッドの一覧を取る直前の、読んだ位置の写し。初めて見るスレッドの読み始めに使う。
         self.baseline = dict(state["positions"])
+        # 見張りを始めた時点の境界。記録が無い（初めての起動、記録が壊れていた、境界を持たない版の記録）
+        # ときに、いまの時刻で決める。次に位置を保存するとき、一緒に保存される。
+        if not common.is_id(state.get("since")):
+            state["since"] = start_position()
         self.polls = 0
         self.settings = settings
         self.member_ids = member_ids  # 型番 → Discord のユーザー ID
@@ -295,10 +308,14 @@ class Listener:
         見張りを始めた後にできたものなら、中の発言はすべてその位置より後で、まだ誰も起こしていない。
         この起動で最初の一覧のとき、親のチャンネルも初めて（前回までの位置が無い）なら、
         見張りを始める前からあったスレッドなので、過去の発言で起こさないよう、いまの最後の発言を位置にする。
+        どちらの場合も、見張りを始めた時点（since）より前の発言は対象にしない。
         """
         start = self.baseline.get(thread["parent_id"])
         if start is not None:
-            return start
+            # 一覧に無かったスレッドが、見張りを始めた後にできたものとは限らない。アーカイブ済みだった
+            # 古いスレッドが進行中に戻ることがあり、その中には、親の位置より後で、見張りを始めるより前の
+            # 発言がありうる。見張りを始めた時点より前の発言では起こさない。
+            return max(start, self.state["since"], key=int)
         last = thread.get("last_message_id")
         return last if common.is_id(last) else thread["id"]
 

@@ -28,6 +28,7 @@ CHANNELS = {"会議室": "999", "雑談": "998"}
 GUILD_ID = "700"
 SECRET_TEXT = "本文はどこにも出さない"
 START = datetime(2026, 12, 3, 12, 0, 0, tzinfo=common.JST)
+REAL_START_POSITION = listen.start_position
 
 
 def token_of(member):
@@ -143,6 +144,9 @@ class ListenTestCase(base.DiscordTestCase):
         for target, attribute, replacement in (
             (listen, "STATE_DIR", self.state_dir),
             (listen, "now", lambda: self.clock),
+            # ほとんどのテストは、発言の ID に小さな数を使う。見張りを始めた時点の境界を 0 にして、
+            # どの ID も「始めた後」として扱う。境界そのものは、時刻から作った ID のテストで確かめる。
+            (listen, "start_position", lambda: "0"),
             (listen, "orca_send", self.fake_orca_send),
             (common.subprocess, "run", keychain),
         ):
@@ -154,6 +158,13 @@ class ListenTestCase(base.DiscordTestCase):
         self.write_config(
             {"channels": CHANNELS, "listen": self.listen_config, "thread_channels": self.thread_channels}
         )
+
+    def use_real_start_position(self):
+        """見張りを始めた時刻を、実際と同じく時計から決める（発言の ID も時刻から作るテスト用）。"""
+        self.clock = datetime.now(common.JST)
+        patcher = mock.patch.object(listen, "start_position", REAL_START_POSITION)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def fake_orca_send(self, bot, subject, body):
         self.sent.append((bot, subject, body))
@@ -583,6 +594,62 @@ class ThreadTest(ListenTestCase):
         self.discord.add(post(17, OWNER_ID), channel="5")
         self.assertTrue(listener.poll())
         self.assertEqual(self.woken(), [BOTS["president"]])
+
+    def test_revived_old_thread_does_not_wake_for_posts_made_before_the_start(self):
+        # 位置のファイルが無い起動。親の最後の発言は 2 日前、アーカイブ済みのスレッドの発言は前日。
+        # 最初の一覧に無かったそのスレッドが、起動後の発言で進行中に戻る。起こすのは、その新着だけ。
+        # 「前日」は親の位置より後だが、起動より前なので、過去の発言。ID は実際と同じく時刻から作る。
+        self.use_real_start_position()
+        parent, old, new = base.snowflake(2880), base.snowflake(1440), base.snowflake(-1)
+        self.discord.add(post(parent, OWNER_ID))
+        listener, _ = self.resident()
+        self.assertTrue(listener.poll())
+        self.discord.add_thread(base.snowflake(4000))
+        thread = list(self.discord.threads)[0]
+        self.discord.add(post(old, OWNER_ID), post(new, OWNER_ID), channel=thread)
+        for _ in range(8):
+            self.assertTrue(listener.poll())
+
+        self.assertEqual(self.woken(), [BOTS["president"]])
+        self.assertIn(f"答える発言のメッセージ ID は {new} です", self.sent[0][2])
+
+    def test_start_position_is_the_id_for_the_current_time(self):
+        self.assertEqual(common.snowflake_time(REAL_START_POSITION()), START)
+
+    def test_start_boundary_is_kept_across_restarts(self):
+        # 境界は最初の起動で決まり、再起動では変わらない。止まっていたあいだにできたスレッドの発言は拾う。
+        self.use_real_start_position()
+        self.discord.add(post(base.snowflake(2880), OWNER_ID))
+        self.listen_once()
+        state = json.loads((self.state_dir / listen.STATE_NAME).read_text(encoding="utf-8"))
+        since = state["since"]
+        self.assertLess(abs((common.snowflake_time(since) - self.clock).total_seconds()), 1)
+
+        self.clock += timedelta(minutes=10)
+        self.discord.add_thread(base.snowflake(-2))
+        thread = list(self.discord.threads)[0]
+        self.discord.add(post(base.snowflake(-3), OWNER_ID), channel=thread)
+        self.listen_once()
+
+        self.assertEqual(self.woken(), [BOTS["president"]])
+        state = json.loads((self.state_dir / listen.STATE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(state["since"], since)
+
+    def test_state_without_start_boundary_gets_one_at_the_next_start(self):
+        # 境界を持たない版の記録。境界はいまの時刻になり、古いスレッドの過去の発言では起こさない。
+        self.use_real_start_position()
+        parent, old, new = base.snowflake(2880), base.snowflake(1440), base.snowflake(-1)
+        self.state_dir.mkdir()
+        (self.state_dir / listen.STATE_NAME).write_text(
+            json.dumps({"positions": {"999": parent, "998": "0"}, "wakes": {}}), encoding="utf-8"
+        )
+        self.discord.add_thread(base.snowflake(4000))
+        thread = list(self.discord.threads)[0]
+        self.discord.add(post(old, OWNER_ID), post(new, OWNER_ID), channel=thread)
+        self.listen_once()
+
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn(f"答える発言のメッセージ ID は {new} です", self.sent[0][2])
 
     def test_old_thread_unarchived_after_the_very_first_poll_does_not_replay_history(self):
         # 最初の回の一覧に無かった（アーカイブ済みだった）古いスレッドが、後から進行中に戻った場合。

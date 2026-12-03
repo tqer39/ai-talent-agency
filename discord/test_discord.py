@@ -339,6 +339,36 @@ class SayTest(DiscordTestCase):
         self.assertIn("発言数の上限", stderr)
         self.assertEqual(discord.posts(), [])
 
+    def test_refusal_at_say_limit_shows_count_and_when_the_next_post_is_allowed(self):
+        history = [message(i, BOT_ID, "社長", "発言", minutes_ago=i) for i in range(1, 11)]
+        discord = FakeDiscord(history)
+        code, _, stderr = self.run_command(say, self.ARGV, discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("直近 30 分に 10 通発言しています（上限 10 通）", stderr)
+        # いちばん古い 1 通（10 分前）が 30 分の外に出れば、次の 1 通を送れる。
+        allowed = common.sent_at(history[-1]) + timedelta(minutes=30)
+        self.assertIn(f"次の 1 通を送れるのは {common.format_time(say.round_up_to_minute(allowed))} 以降", stderr)
+        self.assertIn("あと約 20 分", stderr)
+        self.assertIn("この発言は届いていません", stderr)
+
+    def test_next_allowed_time_when_already_over_the_limit(self):
+        # 上限を下げた直後などで、すでに上限より多いとき。古いほうから 2 通が外に出るまで送れない。
+        self.write_config({"channels": {"会議室": CHANNEL_ID}, "say_limit": 2})
+        history = [message(i, BOT_ID, "社長", "発言", minutes_ago=i) for i in (5, 10, 20)]
+        discord = FakeDiscord(history)
+        code, _, stderr = self.run_command(say, self.ARGV, discord)
+
+        self.assertNotEqual(code, 0)
+        self.assertIn("3 通発言しています（上限 2 通）", stderr)
+        self.assertIn("あと約 20 分", stderr)
+
+    def test_next_allowed_time_is_never_shown_earlier_than_it_is(self):
+        moment = datetime(2026, 12, 3, 3, 30, 7, tzinfo=timezone.utc)
+        self.assertEqual(say.round_up_to_minute(moment), datetime(2026, 12, 3, 3, 31, tzinfo=timezone.utc))
+        on_the_minute = datetime(2026, 12, 3, 3, 30, tzinfo=timezone.utc)
+        self.assertEqual(say.round_up_to_minute(on_the_minute), on_the_minute)
+
     def test_say_limit_ignores_old_and_other_members_posts(self):
         history = [message(i, BOT_ID, "社長", "発言", minutes_ago=i) for i in range(1, 10)]
         history.insert(0, message(100, "222", "プロデューサー", "発言", minutes_ago=0))
@@ -716,6 +746,30 @@ class ThreadSayTest(DiscordTestCase):
         self.say(discord, "--thread", "4000")
 
         self.assertEqual(len(discord.posts()), 1)
+
+    def test_new_thread_post_is_counted_once_not_as_channel_post_plus_thread_starter(self):
+        # 実際の Discord の形: --new-thread の最初の 1 通は直下にあり（thread が付く）、
+        # スレッドの先頭には、別の ID の印（種類 21、元の発言への参照）が同じ発言者で入る。
+        history, threads, thread_history = [message(1, "900", "オーナー", "本文", minutes_ago=9)], [], {}
+        for index in range(3):
+            first = message(snowflake(8 - index), BOT_ID, "社長", "最初の 1 通", minutes_ago=8 - index)
+            first["thread"] = {"id": first["id"]}
+            mark = message(snowflake(8 - index), BOT_ID, "社長", "", minutes_ago=8 - index)
+            mark["type"] = common.THREAD_STARTER_MESSAGE
+            mark["message_reference"] = {"channel_id": CHANNEL_ID, "message_id": first["id"]}
+            mark["referenced_message"] = first
+            history.insert(0, first)
+            threads.append(thread(first["id"], f"話題 {index}", last=snowflake(1)))
+            thread_history[first["id"]] = self.own_posts(2) + [mark]
+        discord = FakeDiscord(history=history, threads=threads)
+        discord.thread_history = thread_history
+
+        # 3 つの話題に 3 通ずつで 9 通。10 通目は通り、11 通目で断る。
+        self.say(discord, "--thread", threads[0]["id"])
+        _, stderr = self.say(discord, "--thread", threads[0]["id"], expect=1)
+
+        self.assertEqual(len(discord.posts()), 1)
+        self.assertIn("10 通発言しています（上限 10 通）", stderr)
 
     def test_empty_thread_does_not_block_the_first_post_in_it(self):
         discord = FakeDiscord(threads=[thread(4000, "話題", last=snowflake(1))])

@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""台帳にあるアイコンを、指定したメンバーの Discord のボットに設定する。
+
+--check を付けると何も変えず、いま設定されているアイコンが台帳どおりかだけを表示する。
+"""
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import json
+import os
+import sys
+import time
+from datetime import datetime
+
+import avatar_common as common
+
+sys.path.insert(0, str(common.REPO_DIR / "discord"))
+import discord_common as discord  # noqa: E402
+
+# 同じメンバーのアイコンを続けて変えないための、こちらで決めた間隔。
+# Discord はアイコンの変更に回数の制限を掛けるが、数を公式ドキュメントに載せていない
+#（「rate limit はコードに固定しない」としている）。短い間に繰り返すと断られるので、広めに取る。
+MIN_INTERVAL_SECONDS = 3600
+STATE_PATH = discord.CACHE_DIR / "avatar-state.json"
+LOCK_PATH = discord.CACHE_DIR / "avatar.lock"
+
+
+@contextlib.contextmanager
+def lock():
+    """set を 1 つずつ通す。台帳を読んでから保存するまでと、間隔を確かめてから設定するまでに割り込ませない。"""
+    try:
+        discord.CACHE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        raise discord.DiscordError(f"排他用のファイル {LOCK_PATH} を開けません: {error.strerror}") from None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def load_state():
+    """メンバーごとの、最後に変更を試みた時刻（UNIX 秒）。"""
+    try:
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict) or not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool) for value in state.values()
+    ):
+        # 読めないときに「試みていない」と扱うと、続けて変えてしまう。
+        raise discord.DiscordError(
+            f"変更の時刻のファイル {STATE_PATH} を読めません。設定しませんでした。"
+            "最後の変更から 1 時間以上たっていると分かっていれば、このファイルを消してください。"
+        )
+    return state
+
+
+def save_state(state):
+    temporary = STATE_PATH.with_name(STATE_PATH.name + ".tmp")
+    try:
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(temporary, STATE_PATH)
+    except OSError as error:
+        raise discord.DiscordError(
+            f"変更の時刻を {STATE_PATH} に書けません: {error.strerror}。設定しませんでした。"
+        ) from None
+
+
+def current_avatar(client):
+    user = client.request("GET", "/users/@me")
+    if not isinstance(user, dict):
+        raise discord.DiscordError("Discord からボットの情報を読めませんでした。")
+    return user.get("avatar")
+
+
+def check(member, entry, current):
+    """台帳と Discord を比べて表示する。台帳どおりなら 0、そうでなければ 1。"""
+    recorded = entry.get("discord_avatar")
+    kind = "仮" if entry.get("kind") == common.KIND_PROVISIONAL else "本番"
+    print(f"{member}: 台帳のアイコンは {entry['file']}（{kind}）")
+    if current is None:
+        print(f"{member}: Discord にアイコンが設定されていません")
+        return 1
+    if recorded is None:
+        print(f"{member}: Discord にアイコンが設定されていますが、台帳に設定の記録がありません")
+        return 1
+    if current != recorded:
+        print(f"{member}: Discord のアイコンが、台帳の設定の記録と違います")
+        return 1
+    print(f"{member}: 台帳どおりに設定されています（設定した時刻 {discord.visible(str(entry.get('set_at')))}）")
+    return 0
+
+
+def load(member):
+    """台帳と、そのメンバーの 1 件と、画像を読む。"""
+    try:
+        ledger = common.load_ledger()
+        entry = common.ledger_entry(ledger, member)
+        image = common.read_image(entry, member)
+    except common.AvatarError as error:
+        raise discord.DiscordError(str(error)) from None
+    return ledger, entry, image
+
+
+def run(args):
+    discord.check_member(args.member)
+    client = discord.Client(discord.get_token(args.member))
+
+    if args.check:
+        _, entry, _ = load(args.member)
+        return check(args.member, entry, current_avatar(client))
+
+    with lock():
+        # 台帳は排他の中で読む。外で読むと、並行して動いた別のメンバーの set が書いた記録を、
+        # 古い台帳の保存で消してしまう。
+        ledger, entry, image = load(args.member)
+        current = current_avatar(client)
+        if current is not None and current == entry.get("discord_avatar"):
+            print(f"{args.member}: すでに台帳どおりに設定されています。変えませんでした。")
+            return 0
+
+        state = load_state()
+        now = time.time()
+        elapsed = now - state.get(args.member, 0)
+        # 時計が戻って最後の試みが今より先になっているときも、間隔を確かめられないので変えない。
+        if elapsed < MIN_INTERVAL_SECONDS:
+            minutes = int((MIN_INTERVAL_SECONDS - elapsed) // 60) + 1
+            raise discord.DiscordError(
+                f"「{args.member}」のアイコンは、直近 {MIN_INTERVAL_SECONDS // 60} 分のうちに変更を試みています。"
+                f"続けて変えません。あと {minutes} 分ほど待ってください。"
+            )
+        # 送る前に書く。失敗した試みも数える。
+        state[args.member] = now
+        save_state(state)
+
+        data_uri = "data:image/png;base64," + base64.b64encode(image).decode("ascii")
+        user = client.request("PATCH", "/users/@me", payload={"avatar": data_uri})
+        new = user.get("avatar") if isinstance(user, dict) else None
+        if not isinstance(new, str) or not new:
+            raise discord.DiscordError(
+                "Discord の応答に新しいアイコンがありません。設定できたかを --check で確かめてください。"
+            )
+
+        entry["discord_avatar"] = new
+        entry["set_at"] = datetime.now(discord.JST).isoformat(timespec="seconds")
+        try:
+            common.save_ledger(ledger)
+        except OSError as error:
+            raise discord.DiscordError(
+                f"アイコンは設定しましたが、台帳に書けませんでした: {error.strerror}。"
+                "もう一度設定せず、台帳を書ける状態にしてから総務に知らせてください。"
+            ) from None
+    print(f"{args.member}: {entry['file']} を設定し、台帳に書きました。")
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--as", dest="member", required=True, help="members/ のファイル名（例: president）")
+    parser.add_argument("--check", action="store_true", help="何も変えず、台帳どおりかだけを表示する")
+    args = parser.parse_args(argv)
+    result = []
+    code = discord.run_cli(lambda parsed: result.append(run(parsed)), args)
+    return code or result[0]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

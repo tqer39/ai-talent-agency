@@ -103,6 +103,22 @@ class CheckTest(unittest.TestCase):
         if track:
             self.git("add", "--", path)
 
+    def outside(self, text):
+        """リポジトリの外に作ったファイルのパスを返す。"""
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        target = Path(temp.name) / "outside.md"
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    def symlink(self, path, target):
+        """path を target への symlink にして、追跡する。"""
+        link = self.root / path
+        if link.exists():
+            link.unlink()
+        link.symlink_to(target)
+        self.git("add", "--", path)
+
     def remove(self, path):
         self.git("rm", "-q", "--cached", "--", path)
         (self.root / path).unlink()
@@ -295,6 +311,57 @@ class CheckTest(unittest.TestCase):
             "`[コード](none.md)`\n\n```text\n[コード](none.md)\n```\n",
         )
         self.assertEqual(self.problems(), [])
+
+    def test_link_to_tracked_file_missing_from_worktree_is_broken(self):
+        # Markdown でない添付は本文を読まないので、リンクの側で実体を確かめる。
+        self.write("company/attachment.txt", "添付\n")
+        self.write("company/rules.md", "[添付](attachment.txt)\n")
+        self.assertEqual(self.problems(), [])
+        (self.root / "company/attachment.txt").unlink()
+        self.assert_one("リンク", "company/rules.md", "attachment.txt")
+
+    def test_link_to_tracked_directory_missing_from_worktree_is_broken(self):
+        self.write("files/attachment.txt", "添付\n")
+        self.write("company/rules.md", "[フォルダ](../files/)\n")
+        self.assertEqual(self.problems(), [])
+        (self.root / "files/attachment.txt").unlink()
+        (self.root / "files").rmdir()
+        self.assert_one("リンク", "../files/")
+
+    def test_link_to_tracked_symlink_is_broken(self):
+        self.symlink("company/attachment.txt", self.outside("添付\n"))
+        self.write("company/rules.md", "[添付](attachment.txt)\n")
+        self.assert_one("リンク", "attachment.txt")
+
+    # symlink
+
+    def test_tracked_symlink_to_outside_is_not_read(self):
+        self.symlink("company/rules.md", self.outside("[外の本文のリンク](outside-none.md)\n"))
+        problems = self.problems()
+        self.assertFalse(any("outside-none.md" in p for p in problems), problems)
+        self.assertTrue(any("company/rules.md" in p and "symlink" in p for p in problems), problems)
+
+    def test_tracked_symlink_to_untracked_file_is_not_read(self):
+        self.write("company/local.md", "[追跡されていない本文のリンク](untracked-none.md)\n", track=False)
+        self.symlink("company/extra.md", self.root / "company/local.md")
+        problems = self.problems()
+        self.assertFalse(any("untracked-none.md" in p for p in problems), problems)
+        self.assertTrue(any("company/extra.md" in p and "symlink" in p for p in problems), problems)
+
+    def test_parent_directory_replaced_by_symlink_is_not_read(self):
+        outside = Path(self.outside("[外の本文のリンク](outside-none.md)\n"))
+        outside.rename(outside.parent / "rules.md")
+        (self.root / "company/rules.md").unlink()
+        (self.root / "company").rmdir()
+        (self.root / "company").symlink_to(outside.parent, target_is_directory=True)
+        problems = self.problems()
+        self.assertFalse(any("outside-none.md" in p for p in problems), problems)
+        self.assertTrue(any("company/rules.md" in p and "symlink" in p for p in problems), problems)
+
+    def test_symlinked_json_is_not_read(self):
+        (self.root / "keychain/map.json").unlink()
+        (self.root / "keychain/map.json").symlink_to(self.outside("{}"))
+        self.assert_one("型番", "keychain/map.json", "symlink")
 
     # チャンネル
 

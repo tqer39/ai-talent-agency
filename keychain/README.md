@@ -163,6 +163,7 @@ Apple の公開ソース（`SecurityTool/macOS/security.c` の `MAX_LINE_LEN`）
 ## 実物で確かめたこと
 
 - `keychain/sync` と `keychain/sync --check` は、オーナーが実際の 1Password とキーチェーンで実行し、対応表の 4 件とも写せて一致した（3 件は 2026-12-03 の朝、4 件目は総務の加入後）。5 件目（`discord-composer`、2026-12-05 に対応表に足した）は、ボットのアプリをまだ作っていないので、まだ写していない。
+- `discord-composer` のアイテムを 1Password に作るまで、`keychain/sync` と `keychain/sync --check` は、この 1 件のために終了コード 1 で終わる。ほかの 4 件は、写せて、確かめられる。そのあいだにほかのトークンを入れ替えたときは、一致しない項目が `discord-composer` の 1 件だけであることを、表示で確かめる。対応表から外さないのは、型番を全部の場所でそろえるため（`ledger/check` が確かめる）。
 
 ## 未確認の点
 

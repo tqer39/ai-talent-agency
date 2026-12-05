@@ -252,12 +252,13 @@ def check_item(item, token):
 
 def run(args):
     items = load_map()
-    token = service_account_token()
-    handle = check_item if args.check else sync_item
-    counts = {}
     # 「まだ」の項目は、1Password にアイテムが無い。読まず、結果にも数えない。
     pending = [item for item in items if item.get("pending")]
     items = [item for item in items if not item.get("pending")]
+    # 読む項目が無ければ、サービスアカウントのトークンも読まない。
+    token = service_account_token() if items else None
+    handle = check_item if args.check else sync_item
+    counts = {}
     for item in items:
         try:
             result = handle(item, token)
@@ -274,7 +275,8 @@ def run(args):
 
     if args.check:
         summary = "、".join(f"{result} {count} 件" for result, count in counts.items())
-        print(f"{len(items)} 件を確かめました: {summary}。何も書いていません。")
+        detail = f": {summary}" if summary else ""
+        print(f"{len(items)} 件を確かめました{detail}。何も書いていません。")
         return 0 if counts.get("一致", 0) == len(items) else 1
     done = counts.get("写しました", 0)
     print(f"{len(items)} 件のうち {done} 件を写しました。")

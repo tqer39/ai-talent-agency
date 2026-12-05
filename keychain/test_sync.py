@@ -430,6 +430,18 @@ class MapTest(SyncTestCase):
         self.assertIn("まだ: discord-composer", out)
         self.assertIn("1 件を確かめました: 一致 1 件。", out)
 
+    def test_all_pending_needs_no_service_account(self):
+        """読む項目が無ければ、サービスアカウントのトークンも読まない。無くても失敗にしない。"""
+        del self.system.keychain[OP_ITEM]
+        self.use_map([dict(self.ITEM, pending=True)])
+        for argv, summary in (((), "0 件のうち 0 件を写しました。"), (("--check",), "0 件を確かめました")):
+            code, out, err = self.run_sync(*argv)
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn("まだ: x-api-key", out)
+            self.assertIn(summary, out)
+        self.assertEqual(self.system.calls, [])
+
     def test_pending_does_not_hide_failures_of_other_items(self):
         pending = dict(self.ITEM, name="later", keychain_account="later", pending=True)
         self.use_map([self.ITEM, pending])

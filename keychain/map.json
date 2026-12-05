@@ -28,7 +28,8 @@
       "name": "discord-composer",
       "op_reference": "op://mujin-geinou/discord-composer/credential",
       "keychain_service": "ai-talent-agency-discord",
-      "keychain_account": "composer"
+      "keychain_account": "composer",
+      "pending": true
     }
   ]
 }

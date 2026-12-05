@@ -114,6 +114,8 @@ def load_map():
                     f"{where}の {key} が使えない形です。使える文字は英数字と . _ - で、"
                     "op_reference は op://保管庫/アイテム/欄 の形にしてください。"
                 )
+        if not isinstance(item.get("pending", False), bool):
+            raise SyncError(f"{where}の pending は true か false にしてください。")
         if item["keychain_service"] == OP_KEYCHAIN_SERVICE:
             raise SyncError(
                 f"{where}の写し先が {OP_KEYCHAIN_SERVICE} です。"
@@ -253,6 +255,9 @@ def run(args):
     token = service_account_token()
     handle = check_item if args.check else sync_item
     counts = {}
+    # 「まだ」の項目は、1Password にアイテムが無い。読まず、結果にも数えない。
+    pending = [item for item in items if item.get("pending")]
+    items = [item for item in items if not item.get("pending")]
     for item in items:
         try:
             result = handle(item, token)
@@ -264,6 +269,8 @@ def run(args):
         else:
             print(f"{result}: {label(item)}")
         counts[result] = counts.get(result, 0) + 1
+    for item in pending:
+        print(f"まだ: {label(item)}。1Password にアイテムが無いので、読んでいません。")
 
     if args.check:
         summary = "、".join(f"{result} {count} 件" for result, count in counts.items())

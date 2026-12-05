@@ -76,7 +76,7 @@ class ImageTest(unittest.TestCase):
             data = (common.REPO_DIR / entry["file"]).read_bytes()
             self.assertEqual(common.sha256(data), entry["sha256"], member)
             if entry["kind"] == common.KIND_PROVISIONAL:
-                self.assertEqual(data, common.provisional_png(member), member)
+                self.assertEqual(data, common.provisional_png(member, entry.get("hue")), member)
 
     def test_color_comes_from_model_number_only(self):
         self.assertEqual(
@@ -189,6 +189,36 @@ class MakeTest(unittest.TestCase):
         self.assertEqual(sorted(after), ALL_MEMBERS)
         self.assertEqual(after["president"], before["president"])
         self.assertIn("president: avatar/provisional/president.png 印 PRE 色相 110 度 変わりません", out)
+
+    def test_new_member_with_close_hue_moves_and_others_stay(self):
+        """composer の型番の色相は 90 度で、president（110 度）と近い。空くまで 30 度ずつ進める。"""
+        workspace = Workspace(self, members=ALL_MEMBERS)
+        run(make)
+        before = workspace.ledger()["members"]
+        (workspace.root / "members" / "composer.md").write_text("", encoding="utf-8")
+
+        code, out, _ = run(make)
+        self.assertEqual(code, 0)
+        after = workspace.ledger()["members"]
+        self.assertEqual(common.hue("composer"), 90)
+        self.assertEqual(after["composer"]["hue"], 150)
+        self.assertIn("composer: avatar/provisional/composer.png 印 COM 色相 150 度 作りました", out)
+        for member in ALL_MEMBERS:
+            self.assertEqual(after[member], before[member])
+            self.assertNotIn("hue", after[member])
+        data = (workspace.root / "avatar/provisional/composer.png").read_bytes()
+        self.assertEqual(data, common.provisional_png("composer", 150))
+
+        # もう一度作っても、進めた色相のまま変わらない。
+        code, out, _ = run(make)
+        self.assertEqual(code, 0)
+        self.assertEqual(workspace.ledger()["members"], after)
+        self.assertIn("composer: avatar/provisional/composer.png 印 COM 色相 150 度 変わりません", out)
+
+    def test_no_free_hue_is_refused(self):
+        taken = {f"m{index:02d}": {"hue": index * 30} for index in range(12)}
+        with self.assertRaisesRegex(common.AvatarError, "色相がありません"):
+            common.assign_hues(sorted(taken) + ["composer"], taken)
 
     def test_changed_file_is_restored(self):
         workspace = Workspace(self)

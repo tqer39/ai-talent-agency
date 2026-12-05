@@ -18,6 +18,9 @@
 | タレント（talent-01） | producer が決める |
 | プロデューサー（producer）、総務（general-affairs） | president が決める |
 | 社長（president） | ほかの 3 人（producer、talent-01、general-affairs）が案を出し、オーナーが選ぶ |
+| 作曲（composer） | 未定 |
+
+作曲（composer）は、この分け方が決まった後に加わった（2026-12-05）。composer の名前を誰が決めるかと、composer が社長の名前の案を出す側に入るかは、オーナーが決めていないので未定。下の共通の決まりは、composer にも効く。
 
 共通の決まり。
 

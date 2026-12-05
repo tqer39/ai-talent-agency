@@ -19,8 +19,9 @@ def run():
     names = common.members()
     if not names:
         raise common.AvatarError("members/ にメンバーがいません。")
-    common.check_distinct(names)
     ledger = common.load_ledger()
+    hues = common.assign_hues(names, ledger["members"])
+    common.check_distinct(names, hues)
     today = datetime.now(JST).date().isoformat()
     common.PROVISIONAL_DIR.mkdir(exist_ok=True)
 
@@ -29,7 +30,7 @@ def run():
         if isinstance(entry, dict) and entry.get("kind") == common.KIND_PRODUCTION:
             print(f"{member}: 本番のアイコンがあるので、作りません")
             continue
-        data = common.provisional_png(member)
+        data = common.provisional_png(member, hues[member])
         path = common.PROVISIONAL_DIR / f"{member}.png"
         relative = path.relative_to(common.REPO_DIR).as_posix()
         digest = common.sha256(data)
@@ -48,8 +49,11 @@ def run():
                 "created_on": today,
                 "command": COMMAND,
             }
+            if hues[member] != common.hue(member):
+                # 型番の色相から進めたときだけ書く。書かないと、同じ絵を作り直せない。
+                ledger["members"][member]["hue"] = hues[member]
             state = "作りました"
-        print(f"{member}: {relative} 印 {common.mark(member)} 色相 {common.hue(member)} 度 {state}")
+        print(f"{member}: {relative} 印 {common.mark(member)} 色相 {hues[member]} 度 {state}")
 
     common.save_ledger(ledger)
 

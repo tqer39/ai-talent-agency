@@ -38,6 +38,7 @@ VALUES = {
     "producer": "value-producer-NOT-REAL",
     "talent-01": "value-talent-01-NOT-REAL",
     "general-affairs": "value-general-affairs-NOT-REAL",
+    "composer": "value-composer-NOT-REAL",
 }
 # 対応表（map.json）の件数。メンバーが増えたら VALUES に足す。
 TOTAL = len(VALUES)

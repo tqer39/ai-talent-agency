@@ -1,5 +1,13 @@
 {
   "members": {
+    "composer": {
+      "command": "avatar/make",
+      "created_on": "2026-12-05",
+      "file": "avatar/provisional/composer.png",
+      "hue": 150,
+      "kind": "provisional",
+      "sha256": "11d8efe54a39741ae33f63fe4ffb76f5207c618d8d3623a8c8be7d7c238e6193"
+    },
     "general-affairs": {
       "command": "avatar/make",
       "created_on": "2026-12-03",

@@ -23,6 +23,13 @@
       "op_reference": "op://mujin-geinou/discord-general-affairs/credential",
       "keychain_service": "ai-talent-agency-discord",
       "keychain_account": "general-affairs"
+    },
+    {
+      "name": "discord-composer",
+      "op_reference": "op://mujin-geinou/discord-composer/credential",
+      "keychain_service": "ai-talent-agency-discord",
+      "keychain_account": "composer",
+      "pending": true
     }
   ]
 }

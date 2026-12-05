@@ -99,8 +99,43 @@ def hue(member):
     return int.from_bytes(digest[:4], "big") % 360
 
 
-def color(member):
-    red, green, blue = colorsys.hls_to_rgb(hue(member) / 360, LIGHTNESS, SATURATION)
+def hue_distance(first, second):
+    difference = abs(first - second) % 360
+    return min(difference, 360 - difference)
+
+
+def assign_hues(names, ledger_members):
+    """全員の色相を決める。台帳にいる人の色相は変えない。
+
+    新しい人は型番の色相から始め、すでに決まった誰かと近ければ、
+    MIN_HUE_DISTANCE 度ずつ進めて、最初に空いた色相にする。
+    すでに Discord に設定したアイコンを、後から加わった人のために変えないため。
+    """
+    hues = {}
+    for member in names:
+        entry = ledger_members.get(member)
+        if isinstance(entry, dict):
+            hues[member] = entry.get("hue", hue(member))
+    for member in names:
+        if member in hues:
+            continue
+        for step in range(0, 360, MIN_HUE_DISTANCE):
+            candidate = (hue(member) + step) % 360
+            if all(hue_distance(candidate, taken) >= MIN_HUE_DISTANCE for taken in hues.values()):
+                hues[member] = candidate
+                break
+        else:
+            raise AvatarError(
+                f"「{member}」に、ほかの全員から {MIN_HUE_DISTANCE} 度以上離れた色相がありません。"
+                "色の決め方を見直してください。"
+            )
+    return hues
+
+
+def color(member, hue_value=None):
+    if hue_value is None:
+        hue_value = hue(member)
+    red, green, blue = colorsys.hls_to_rgb(hue_value / 360, LIGHTNESS, SATURATION)
     return tuple(round(value * 255) for value in (red, green, blue))
 
 
@@ -108,12 +143,13 @@ def mark(member):
     return member[:MARK_LENGTH].upper()
 
 
-def check_distinct(names):
+def check_distinct(names, hues=None):
     """全員の色と印が見分けられるかを確かめる。好みで直さず、だめなら作らない。"""
+    if hues is None:
+        hues = {member: hue(member) for member in names}
     for index, first in enumerate(names):
         for second in names[index + 1 :]:
-            difference = abs(hue(first) - hue(second))
-            distance = min(difference, 360 - difference)
+            distance = hue_distance(hues[first], hues[second])
             if distance < MIN_HUE_DISTANCE:
                 raise AvatarError(
                     f"「{first}」と「{second}」の色相が {distance} 度しか離れていません"
@@ -214,8 +250,8 @@ def png(pixels, palette):
     )
 
 
-def provisional_png(member):
-    return png(draw(member), (color(member), INK))
+def provisional_png(member, hue_value=None):
+    return png(draw(member), (color(member, hue_value), INK))
 
 
 def sha256(data):

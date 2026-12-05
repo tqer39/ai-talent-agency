@@ -39,7 +39,7 @@ VALUES = {
     "talent-01": "value-talent-01-NOT-REAL",
     "general-affairs": "value-general-affairs-NOT-REAL",
 }
-# 対応表（map.json）の件数。メンバーが増えたら VALUES に足す。
+# 対応表（map.json）の、「まだ」（pending）ではない項目の件数。メンバーが増えたら VALUES に足す。
 TOTAL = len(VALUES)
 OLD_VALUE = "old-value-NOT-REAL"
 DISCORD_SERVICE = "ai-talent-agency-discord"
@@ -396,9 +396,61 @@ class MapTest(SyncTestCase):
     def test_repository_map_has_the_three_discord_items(self):
         items = sync.load_map()
         self.assertEqual(
-            [(item["op_reference"], item["keychain_service"], item["keychain_account"]) for item in items],
+            [
+                (item["op_reference"], item["keychain_service"], item["keychain_account"])
+                for item in items
+                if not item.get("pending")
+            ],
             [(reference(member), DISCORD_SERVICE, member) for member in VALUES],
         )
+
+    def test_pending_item_is_not_read_and_not_counted(self):
+        """1Password にアイテムが無い項目。読まず、ほかの項目の結果だけで終了コードを決める。"""
+        self.system.vault[self.ITEM["op_reference"]] = "x-value-NOT-REAL"
+        self.secrets.append("x-value-NOT-REAL")
+        pending = {
+            "name": "discord-composer",
+            "op_reference": reference("composer"),
+            "keychain_service": DISCORD_SERVICE,
+            "keychain_account": "composer",
+            "pending": True,
+        }
+        self.use_map([self.ITEM, pending])
+
+        code, out, err = self.run_sync()
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("まだ: discord-composer", out)
+        self.assertIn("1 件のうち 1 件を写しました。", out)
+        self.assertEqual(len(self.system.commands("op")), 1)
+        self.assertIsNone(self.stored("composer"))
+
+        code, out, err = self.run_sync("--check")
+        self.assertEqual(code, 0)
+        self.assertIn("まだ: discord-composer", out)
+        self.assertIn("1 件を確かめました: 一致 1 件。", out)
+
+    def test_all_pending_needs_no_service_account(self):
+        """読む項目が無ければ、サービスアカウントのトークンも読まない。無くても失敗にしない。"""
+        del self.system.keychain[OP_ITEM]
+        self.use_map([dict(self.ITEM, pending=True)])
+        for argv, summary in (((), "0 件のうち 0 件を写しました。"), (("--check",), "0 件を確かめました")):
+            code, out, err = self.run_sync(*argv)
+            self.assertEqual(code, 0)
+            self.assertEqual(err, "")
+            self.assertIn("まだ: x-api-key", out)
+            self.assertIn(summary, out)
+        self.assertEqual(self.system.calls, [])
+
+    def test_pending_does_not_hide_failures_of_other_items(self):
+        pending = dict(self.ITEM, name="later", keychain_account="later", pending=True)
+        self.use_map([self.ITEM, pending])
+        code, _, err = self.run_sync()
+        self.assertEqual(code, 1)
+        self.assertIn("x-api-key", err)
+
+    def test_pending_must_be_true_or_false(self):
+        self.assert_rejected([dict(self.ITEM, pending="yes")], "pending")
 
     def test_new_kind_of_item_can_be_added(self):
         self.system.vault[self.ITEM["op_reference"]] = "x-value-NOT-REAL"

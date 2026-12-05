@@ -55,6 +55,7 @@ security add-generic-password -s ai-talent-agency-op -a service-account -w
 | `discord-producer` | プロデューサーのボットのトークン | `ai-talent-agency-discord` / `producer` |
 | `discord-talent-01` | タレントのボットのトークン | `ai-talent-agency-discord` / `talent-01` |
 | `discord-general-affairs` | 総務のボットのトークン | `ai-talent-agency-discord` / `general-affairs` |
+| `discord-composer` | 作曲のボットのトークン。ボットのアプリをまだ作っていないので、アイテムもまだ無い（2026-12-05）。対応表では「まだ」（`pending`）にしてある | `ai-talent-agency-discord` / `composer` |
 
 ### 5. 写して、確かめる
 
@@ -76,6 +77,7 @@ keychain/sync
 写しました: discord-producer（キーチェーン ai-talent-agency-discord / producer）
 写しました: discord-talent-01（キーチェーン ai-talent-agency-discord / talent-01）
 写しました: discord-general-affairs（キーチェーン ai-talent-agency-discord / general-affairs）
+まだ: discord-composer（キーチェーン ai-talent-agency-discord / composer）。1Password にアイテムが無いので、読んでいません。
 4 件のうち 4 件を写しました。
 ```
 
@@ -130,6 +132,9 @@ X の API キーなどを足すときは、保管庫にアイテムを作り、`
 | `op_reference` | 1Password の参照。`op://保管庫/アイテム/欄` の形 |
 | `keychain_service` | 写し先のキーチェーンのサービス名 |
 | `keychain_account` | 写し先のキーチェーンのアカウント名 |
+| `pending` | 無くてよい。`true` にすると「まだ」の項目になる。1Password にアイテムをまだ作っていない項目に付ける |
+
+「まだ」の項目は、`sync` も `sync --check` も 1Password を読まず、「まだ: 名前」と表示するだけで、件数にも終了コードにも数えない。ほかの項目の失敗は、そのまま終了コード 1 になる。アイテムを作ったら、`pending` を消してから `sync` を実行する。型番を全部の場所でそろえるために（`ledger/check` が確かめる）、アイテムより先に対応表へ足すときに使う。
 
 使える文字は、英数字と `.` `_` `-`。先頭は英数字。空白や日本語を含む名前のアイテムは、参照に書けない。サービスアカウントのトークンの置き場所（`ai-talent-agency-op`）は、写し先にできない。
 
@@ -160,7 +165,8 @@ Apple の公開ソース（`SecurityTool/macOS/security.c` の `MAX_LINE_LEN`）
 
 ## 実物で確かめたこと
 
-- `keychain/sync` と `keychain/sync --check` は、オーナーが実際の 1Password とキーチェーンで実行し、対応表の 4 件とも写せて一致した（3 件は 2026-12-03 の朝、4 件目は総務の加入後）。
+- `keychain/sync` と `keychain/sync --check` は、オーナーが実際の 1Password とキーチェーンで実行し、対応表の 4 件とも写せて一致した（3 件は 2026-12-03 の朝、4 件目は総務の加入後）。5 件目（`discord-composer`、2026-12-05 に対応表に足した）は、ボットのアプリをまだ作っていないので、まだ写していない。
+- `discord-composer` は、対応表で「まだ」（`"pending": true`）にしてある。1Password にアイテムを作ったら、`pending` を消してから `keychain/sync` を実行する。「まだ」の項目を飛ばす動きは、テストで確かめただけで、実際の 1Password とキーチェーンでは確かめていない。
 
 ## 未確認の点
 

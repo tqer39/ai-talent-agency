@@ -14,7 +14,8 @@
       "president": "<Orca のボット名>",
       "producer": "<Orca のボット名>",
       "talent-01": "<Orca のボット名>",
-      "general-affairs": "<Orca のボット名>"
+      "general-affairs": "<Orca のボット名>",
+      "composer": "<Orca のボット名>"
     },
     "wake_limit": 10,
     "wake_window_minutes": 30

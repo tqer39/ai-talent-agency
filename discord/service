@@ -1,0 +1,730 @@
+#!/usr/bin/env python3
+"""受信係（discord/listen）を、この Mac の launchd（LaunchAgent）で動かす。
+
+  install    LaunchAgent の plist を ~/Library/LaunchAgents/ に置いて読み込む（--dry-run で plist を表示するだけ）
+  uninstall  読み込みを外して、plist を消す
+  status     launchd での状態、受信係のプロセス、続けての失敗の記録、ログの場所を表示する
+  try        別のラベルで 1 回だけ check を launchd の下で動かし、結果を表示して外す（切り替えの前の確かめ）
+  run        （launchd が呼ぶ）受信係を動かし、ログを書き、続けて失敗したら一次請けを起こす
+  check      （try が呼ぶ）python、設定ファイル、キーチェーン、Discord、Orca の CLI を使えるかを確かめる
+"""
+
+import argparse
+import contextlib
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+import plistlib
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from xml.sax.saxutils import escape
+
+import discord_common as common
+
+DEFAULT_LABEL = "com.mujin-geinou.discord-listen"
+# Orca の CLI に渡す送り主の名前。Orca の再起動で変わらず、どのペインの名前でもないので、
+# メンバーのボットからの返事が、無関係なペインに届かない。
+SENDER = "mujin-geinou-listen"
+HOME = pwd.getpwuid(os.getuid()).pw_dir
+PLIST_DIR = os.path.join(HOME, "Library", "LaunchAgents")
+LOG_DIR = os.path.join(HOME, "Library", "Logs", "mujin-geinou")
+TEMPLATE = common.DISCORD_DIR / "launchd.plist.template"
+LISTEN = common.DISCORD_DIR / "listen"
+STATE_PATH = common.CACHE_DIR / "service-state.json"
+SERVICE_LOG = "service.log"
+CHECK_LOG = "check.log"
+OUT_LOG = "listen.out.log"
+ERR_LOG = "listen.err.log"
+# ログ 1 つの大きさの上限。超えたら .1 に移し、1 世代だけ残す。
+LOG_MAX_BYTES = 1024 * 1024
+# 「続けて失敗している」の判断: この秒数のあいだに、この回数止まった。
+FAILURE_WINDOW_SECONDS = 10 * 60
+FAILURE_THRESHOLD = 3
+# 同じ失敗で何度も起こさないよう、一次請けを起こすのは、この秒数に 1 回まで。
+NOTICE_INTERVAL_SECONDS = 60 * 60
+# 診断のために読むのは、エラーのログの末尾のこれだけ（ファイル全体は読まない）。
+TAIL_BYTES = 64 * 1024
+TAIL_LINES = 50
+# ログを写す塊の大きさ。行の長さに頼らない。
+CHUNK_BYTES = 64 * 1024
+ORCA_TIMEOUT_SECONDS = 60
+SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+# エラーのログの行を、決まった種類に分ける。通知には種類の名前と数だけを入れ、ログの文字は写さない。
+# ログには、スレッドの名前など Discord から来る外部の入力が混ざるため（閉じ括弧を含む名前もありうる）。
+# 上から順に当てはめる。listen と discord_common が出す決まった文言で見分ける。
+DIAGNOSES = [
+    ("受信係はすでに動いています", "受信係がもう 1 つ動いている（起動を断られた）"),
+    ("キーチェーン", "キーチェーンからトークンを読めない"),
+    ("設定ファイル", "設定ファイルの問題"),
+    ("rate limit", "Discord の rate limit で待っている"),
+    ("を起こせません", "Orca の CLI でメンバーを起こせなかった"),
+    ("想定外の失敗", "想定外の失敗"),
+    ("エラー:", "Discord を読めなかった"),
+    ("見張りを始めます", "見張りを始めた"),
+    ("見張りを終わります", "見張りを終えた"),
+]
+
+
+def now():
+    """いまの時刻（UNIX 時間）。テストではこの関数を差し替える。"""
+    return time.time()
+
+
+def launchctl(*args):
+    """launchctl を呼ぶ。テストではこの関数を差し替える。"""
+    try:
+        return subprocess.run(["launchctl", *args], capture_output=True, text=True, check=False)
+    except OSError as error:
+        # 実行できなかったことも、失敗の終了コードとして扱う（どの呼び出し元も、戻すか止める道を通る）。
+        return subprocess.CompletedProcess(["launchctl", *args], 127, "", type(error).__name__)
+
+
+def domain():
+    return f"gui/{os.getuid()}"
+
+
+def plist_path(label):
+    return os.path.join(PLIST_DIR, f"{label}.plist")
+
+
+def check_label(label):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.\-]*", label):
+        raise common.DiscordError(f"ラベル「{common.visible(label)}」には英数字と . - だけを使ってください。")
+
+
+def orca_cli():
+    """Orca の CLI の絶対パス。Orca のターミナルでは ORCA_CLI_COMMAND が、ほかでは PATH が教える。"""
+    named = os.environ.get("ORCA_CLI_COMMAND")
+    if named and os.path.isabs(named) and os.access(named, os.X_OK):
+        return named
+    found = shutil.which("orca")
+    if not found:
+        raise common.DiscordError("Orca の CLI（orca）が見つかりません。Orca のターミナルで実行してください。")
+    return os.path.abspath(found)
+
+
+def render(label, command, keep_alive, log_name, python, orca):
+    """ひな形を、この Mac の値で埋めた plist の文字列にする。"""
+    path = []
+    for directory in [os.path.dirname(python), os.path.dirname(orca), *SYSTEM_PATH]:
+        if directory not in path:
+            path.append(directory)
+    values = {
+        "LABEL": label,
+        "PYTHON": python,
+        "SERVICE": str(common.DISCORD_DIR / "service"),
+        "COMMAND": command,
+        "WORKDIR": str(common.DISCORD_DIR.parent),
+        "PATH": ":".join(path),
+        "HOME": HOME,
+        "ORCA_CLI": orca,
+        "SENDER": SENDER,
+        "KEEP_ALIVE": "true" if keep_alive else "false",
+        "LOG_DIR": LOG_DIR,
+        "LOG_NAME": log_name,
+    }
+    template = TEMPLATE.read_text(encoding="utf-8")
+    unknown = sorted(set(re.findall(r"@([A-Z_]+)@", template)) - set(values))
+    if unknown:
+        raise common.DiscordError(f"ひな形に埋められない名前があります: {', '.join(unknown)}")
+    # 1 回だけ置き換える。埋めた値（パス）に @HOME@ のような文字があっても、置き換え直さない。
+    text = re.sub(r"@([A-Z_]+)@", lambda match: escape(values[match.group(1)]), template)
+    plistlib.loads(text.encode("utf-8"))  # 壊れた plist を置かない
+    return text
+
+
+# launchctl print が「そのジョブは無い」ときに返す終了コード（この Mac の launchctl で確かめた）。
+NOT_FOUND = 113
+
+
+def loaded(label):
+    """読み込まれているかを返す。分からないとき（見つからない以外の失敗）は、エラーにする。"""
+    result = launchctl("print", f"{domain()}/{label}")
+    if result.returncode == 0:
+        return True
+    if result.returncode == NOT_FOUND:
+        return False
+    raise common.DiscordError(
+        f"launchctl print が終了コード {result.returncode} で失敗し、登録があるかを確かめられません。"
+        "何も変えていません。"
+    )
+
+
+def check_existing(label, path):
+    """置き換える plist が、このラベルのものかを確かめる。ほかのものは触らない。"""
+    if os.path.islink(path):
+        raise common.DiscordError(f"{path} はシンボリックリンクです。リンク先を書き換えないよう、何もしません。")
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as file:
+        old = file.read()
+    try:
+        current = plistlib.loads(old).get("Label")
+    except Exception:
+        current = None
+    if current != label:
+        raise common.DiscordError(f"{path} は、ほかのジョブの plist か、読めない plist です。何もしません。")
+    return old
+
+
+def stage(path, data):
+    """path と同じディレクトリに、新しく作った一時ファイル（O_EXCL。既にあるものやリンクはたどらない）に書く。"""
+    directory, name = os.path.split(path)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".new", dir=directory)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(data)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(temporary)
+        raise
+    return temporary
+
+
+def write_file(path, data):
+    """一時ファイルに書いてから置き換える。途中で失敗しても、元のファイルは残る。"""
+    temporary = stage(path, data)
+    try:
+        os.replace(temporary, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(temporary)
+        raise
+
+
+def bootout(label):
+    """登録を外す。登録が無ければ何もしない。外せなかったら、エラーにする。"""
+    if not loaded(label):
+        return False
+    result = launchctl("bootout", f"{domain()}/{label}")
+    if result.returncode != 0 and loaded(label):
+        raise common.DiscordError(
+            f"launchctl bootout が終了コード {result.returncode} で失敗しました: {result.stderr.strip()[:200]}"
+        )
+    return True
+
+
+def load(label, text):
+    """plist を置いて読み込む。失敗したら、前の plist と登録に戻す。"""
+    os.makedirs(PLIST_DIR, exist_ok=True)
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    path = plist_path(label)
+    old = check_existing(label, path)
+    data = text.encode("utf-8")
+    # 先に書けることを確かめる（前の登録はまだ外さない）。
+    try:
+        staged = stage(path, data)
+    except OSError as error:
+        raise common.DiscordError(f"plist を書けません（{error.strerror}）。前の登録はそのままです。") from None
+    try:
+        was_loaded = bootout(label)
+    except common.DiscordError:
+        os.remove(staged)
+        raise
+    try:
+        os.replace(staged, path)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.remove(staged)
+        if not was_loaded:
+            note = "前の plist はそのままです。"
+        elif launchctl("bootstrap", domain(), path).returncode == 0:
+            note = "前の登録に戻しました。"
+        else:
+            note = "前の登録を戻せず、登録が外れたままです。discord/service status で確かめてください。"
+        raise common.DiscordError(f"plist を置き換えられません（{error.strerror}）。{note}") from None
+    result = launchctl("bootstrap", domain(), path)
+    if result.returncode == 0:
+        return path
+    restored = "前の plist は無かったので、置いた plist を消しました。"
+    try:
+        if old is None:
+            os.remove(path)
+        else:
+            write_file(path, old)
+            if was_loaded and launchctl("bootstrap", domain(), path).returncode != 0:
+                raise OSError("bootstrap")
+            restored = "前の plist と登録に元に戻しました。"
+    except OSError:
+        restored = "元に戻せませんでした。discord/service status で確かめてください。"
+    raise common.DiscordError(
+        f"launchctl bootstrap が終了コード {result.returncode} で失敗しました: "
+        f"{result.stderr.strip()[:200]}。{restored}"
+    )
+
+
+def unload(label):
+    """登録を外してから plist を消す。外せなかったら、plist を残してエラーにする。"""
+    check_existing(label, plist_path(label))  # リンクと、ほかのジョブの plist は触らない
+    unloaded = bootout(label)
+    path = plist_path(label)
+    removed = False
+    if os.path.exists(path):
+        os.remove(path)
+        removed = True
+    return unloaded, removed
+
+
+def install(args):
+    check_label(args.label)
+    text = render(args.label, "run", True, SERVICE_LOG, sys.executable, orca_cli())
+    if args.dry_run:
+        print(text, end="")
+        return
+    path = load(args.label, text)
+    print(f"入れました: {path}（ラベル {args.label}）。ログは {LOG_DIR}/ にあります。")
+
+
+def uninstall(args):
+    check_label(args.label)
+    unloaded, removed = unload(args.label)
+    print(f"launchd から外しました: {'はい' if unloaded else '読み込まれていませんでした'}。"
+          f"plist を消しました: {'はい' if removed else '在りませんでした'}。")
+
+
+def launchd_lines(label):
+    result = launchctl("print", f"{domain()}/{label}")
+    if result.returncode != 0:
+        return None
+    # ジョブそのものの行だけ（1 段だけ字下げされた行）。入れ子の state などは拾わない。
+    pattern = re.compile(r"\t(state|pid|last exit code|runs) = ")
+    return [line.strip() for line in result.stdout.splitlines() if pattern.match(line)]
+
+
+def status(args):
+    check_label(args.label)
+    lines = launchd_lines(args.label)
+    print(f"ラベル: {args.label}")
+    print(f"plist: {plist_path(args.label)}（{'ある' if os.path.exists(plist_path(args.label)) else 'ない'}）")
+    if lines is None:
+        print("launchd: 読み込まれていません")
+    else:
+        for line in lines:
+            print(f"launchd: {line}")
+    found = subprocess.run(["pgrep", "-f", "discord/[l]isten"], capture_output=True, text=True, check=False)
+    pids = found.stdout.split()
+    print(f"受信係のプロセス: {', '.join(pids) if pids else 'ありません'}")
+    state = load_state()
+    at = now()
+    # 失敗の記録と同じ窓で数える。いまより後の記録（時計が戻った）は、次の記録で捨てられるので数えない。
+    recent = [t for t in state["failures"] if 0 <= at - t < FAILURE_WINDOW_SECONDS]
+    print(f"直近 {FAILURE_WINDOW_SECONDS // 60} 分に止まった回数: {len(recent)}")
+    if state["last_notice"] is not None and state["last_notice"] <= at:
+        # 送れたかどうかは記録していない（送ろうとした時刻で、1 時間に 1 回を数える）。
+        print(f"最後に一次請けを起こそうとした時刻: {stamp(state['last_notice'])}")
+    print(f"ログ: {LOG_DIR}/（{SERVICE_LOG}、{OUT_LOG}、{ERR_LOG}）")
+
+
+def try_check(args):
+    """別のラベルで check を 1 回だけ launchd の下で動かす。本番の受信係には触らない。"""
+    check_label(args.label)
+    label = f"{args.label}.check"
+    log = os.path.join(LOG_DIR, CHECK_LOG)
+    text = render(label, "check", False, CHECK_LOG, sys.executable, orca_cli())
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    if os.path.lexists(plist_path(label)) or loaded(label):
+        # 確かめのためのジョブは、この実行だけのもの。同じ名前のジョブがあれば、置き換えずに断る。
+        raise common.DiscordError(f"ラベル {label} のジョブか plist がすでにあります。何も変えていません。")
+    if os.path.exists(log):
+        os.remove(log)
+    load(label, text)
+    try:
+        code = None
+        deadline = time.monotonic() + args.timeout
+        while time.monotonic() < deadline:
+            lines = launchd_lines(label) or []
+            finished = [line for line in lines if line.startswith("last exit code =")]
+            if any(line == "state = not running" for line in lines) and finished:
+                code = finished[0].split("=", 1)[1].strip()
+                break
+            time.sleep(1)
+    finally:
+        unload(label)
+    if os.path.exists(log):
+        with open(log, encoding="utf-8", errors="replace") as file:
+            print(file.read(), end="")
+    if code is None:
+        raise common.DiscordError(f"{args.timeout} 秒のうちに確かめが終わりませんでした。")
+    if code != "0":
+        raise common.DiscordError(f"launchd の下での確かめが失敗しました（終了コード {code}）。")
+    print("launchd の下での確かめが通りました。")
+
+
+def listen_module():
+    """受信係（discord/listen）を、設定の確かめに使うため読み込む。拡張子が無いので、ローダーを指定する。"""
+    path = str(common.DISCORD_DIR / "listen")
+    loader = importlib.machinery.SourceFileLoader("discord_listen", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def check(_args):
+    """launchd の下で、受信係が使うものを使えるかを確かめる。トークンは表示しない。"""
+    failed = []
+    print(f"python: {sys.executable}（{sys.version.split()[0]}）")
+    print(f"送り主（ORCA_TERMINAL_HANDLE）: {os.environ.get('ORCA_TERMINAL_HANDLE', '（なし）')}")
+    config = common.load_config()
+    # 受信係と同じ確かめ方で、設定を先に確かめる。通らなければ、キーチェーンも Orca も見ない。
+    settings = listen_module().load_settings(config)
+    bots = settings["bots"]
+    members = sorted({settings["watcher"], *bots})
+    print(f"設定ファイル: 読めました（チャンネル {len(config['channels'])} 個、メンバー {len(members)} 人）")
+    for member in members:
+        try:
+            common.Client(common.get_token(member)).request("GET", "/users/@me")
+            print(f"{member}: キーチェーンから読めて、Discord に通りました")
+        except common.DiscordError as error:
+            failed.append(member)
+            print(f"{member}: 失敗 {common.visible(str(error))}")
+    wanted = list(bots.values())
+    notify = (config.get("service") or {}).get("notify_bot")
+    if notify:
+        wanted.append(notify)
+    try:
+        result = subprocess.run([orca_cli(), "bot", "list"], capture_output=True, text=True,
+                                check=False, timeout=ORCA_TIMEOUT_SECONDS)
+        missing = [bot for bot in wanted if f'"bot:{bot}"' not in result.stdout]
+        if result.returncode != 0 or missing:
+            failed.append("orca")
+            print(f"Orca の CLI: 失敗（終了コード {result.returncode}、見つからないボット {len(missing)} 個）")
+        else:
+            print(f"Orca の CLI: 呼べました（設定のボット {len(wanted)} 個がすべてあります）")
+    except (OSError, subprocess.SubprocessError, common.DiscordError) as error:
+        failed.append("orca")
+        print(f"Orca の CLI: 実行できません（{type(error).__name__}）")
+    if failed:
+        raise common.DiscordError(f"使えないものがあります: {', '.join(failed)}")
+
+
+# ---- run: launchd が呼ぶ本体 ----
+
+
+def stamp(seconds):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seconds))
+
+
+# 時刻として受け付ける上限（西暦 5000 年ごろ）。巨大な整数を float にしようとして例外にならないよう、先に比べる。
+MAX_TIME = 10 ** 11
+
+
+def valid_time(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return 0 <= value < MAX_TIME
+
+
+def load_state():
+    """失敗の記録を読む。形が違うもの、有限でない時刻、負の時刻は捨てる。"""
+    try:
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict):
+        state = {}
+    failures = state.get("failures")
+    failures = [t for t in failures if valid_time(t)] if isinstance(failures, list) else []
+    last = state.get("last_notice")
+    return {"failures": failures, "last_notice": last if valid_time(last) else None}
+
+
+def save_state(state):
+    STATE_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = STATE_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state), encoding="utf-8")
+    os.replace(temporary, STATE_PATH)
+
+
+def lock_path():
+    return STATE_PATH.with_suffix(".lock")
+
+
+@contextlib.contextmanager
+def state_lock():
+    """失敗の記録の読み書きを、wrapper どうしで 1 つずつにする。"""
+    STATE_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(lock_path(), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def record_failure(state, at):
+    """止まった時刻を足し、起こすべきかを返す。古い記録は捨てる。
+
+    いまより後の記録は、時計が戻ったものとして捨てる（残すと、窓や 1 時間の抑えが長く続く）。
+    """
+    state["failures"] = [t for t in state["failures"] if 0 <= at - t < FAILURE_WINDOW_SECONDS] + [at]
+    last = state["last_notice"]
+    if last is not None and last > at:
+        state["last_notice"] = last = None
+    if len(state["failures"]) < FAILURE_THRESHOLD:
+        return False
+    if last is not None and at - last < NOTICE_INTERVAL_SECONDS:
+        return False
+    state["last_notice"] = at
+    return True
+
+
+def update_failures():
+    """ロックの中で、失敗を記録して保存する。起こすべきかと、窓の中の回数を返す。
+
+    保存できなかったときは起こさない。抑えの記録が残らないまま送ると、起動し直すたびに送ってしまう。
+    """
+    with state_lock():
+        # 時刻はロックを取ってから読む。先に読んで待つと、後から来た記録を未来のものとして消してしまう。
+        at = now()
+        state = load_state()
+        should = record_failure(state, at)
+        try:
+            save_state(state)
+        except OSError as error:
+            log(f"失敗の記録を保存できないので、一次請けは起こしません（{type(error).__name__}）。")
+            should = False
+    return should, len(state["failures"])
+
+
+def tail_bytes(path, size):
+    """ファイルの末尾 size バイトと、ファイル全体を読み切ったかを返す。"""
+    if size <= 0:
+        return b"", False
+    try:
+        with open(path, "rb") as file:
+            file.seek(0, os.SEEK_END)
+            start = max(0, file.tell() - size)
+            file.seek(start)
+            return file.read(size), start == 0
+    except OSError:
+        return b"", True
+
+
+def read_tail(path, size=TAIL_BYTES):
+    """ファイルの末尾 size バイトだけを読む。"""
+    return tail_bytes(path, size)[0].decode("utf-8", errors="replace")
+
+
+def classify(line):
+    for marker, name in DIAGNOSES:
+        if marker in line:
+            return name
+    return "そのほか"
+
+
+def diagnose(path, count=TAIL_LINES):
+    """エラーのログの末尾を、決まった種類と数にまとめる。ログの文字は写さない。"""
+    # いまのログの末尾から読み、残りの予算があるときだけ、続いている古いログ（.1）の末尾で埋める。
+    data, whole = tail_bytes(path, TAIL_BYTES)
+    if whole:
+        data = tail_bytes(f"{path}.1", TAIL_BYTES - len(data))[0] + data
+    text = data.decode("utf-8", errors="replace")
+    lines = [line for line in text.splitlines() if line.strip()][-count:]
+    if not lines:
+        return ["（エラーのログがありません）"]
+    counts = {}
+    for line in lines:
+        name = classify(line)
+        counts[name] = counts.get(name, 0) + 1
+    return [f"最後の行: {classify(lines[-1])}", f"末尾 {len(lines)} 行の内訳:",
+            *(f"- {name}: {number} 行" for name, number in counts.items())]
+
+
+def notify(label, code, failures):
+    """一次請けを Orca で起こす。宛先は設定ファイルの service にある。"""
+    try:
+        settings = common.load_config().get("service") or {}
+    except common.DiscordError as error:
+        settings = {}
+        log(f"設定ファイルを読めないので、一次請けを起こせません: {error}")
+    bot = settings.get("notify_bot")
+    if not isinstance(bot, str) or not bot:
+        log("設定ファイルに service.notify_bot が無いので、一次請けを起こしません。")
+        return
+    diagnosis = diagnose(os.path.join(LOG_DIR, ERR_LOG))
+    body = "\n".join([
+        f"受信係（launchd のジョブ {label}）が、直近 {FAILURE_WINDOW_SECONDS // 60} 分に {failures} 回止まりました。"
+        "launchd が起動し直していますが、続けて失敗しています。",
+        f"最後の終了コード: {code}",
+        "状態を見る: discord/service status",
+        f"ログ: ~/Library/Logs/mujin-geinou/{ERR_LOG}",
+        f"この知らせは {NOTICE_INTERVAL_SECONDS // 60} 分に 1 回までです。",
+        "",
+        "エラーのログの末尾の診断（ログの文字は写していません。中身はログで見てください）:",
+        *diagnosis,
+    ])
+    command = [orca_cli(), "orchestration", "send", "--from", SENDER, "--to", f"bot:{bot}"]
+    chat = settings.get("notify_chat")
+    if isinstance(chat, str) and chat:
+        command += ["--chat", chat]
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".txt", delete=False) as file:
+        file.write(body + "\n")
+    try:
+        command += ["--type", "handoff", "--subject", "無人芸能: 受信係が続けて止まっています", "--body-file", file.name]
+        result = subprocess.run(command, capture_output=True, text=True, check=False,
+                                timeout=ORCA_TIMEOUT_SECONDS)
+        if result.returncode == 0:
+            log("一次請けを起こしました。")
+        else:
+            log(f"一次請けを起こせませんでした（終了コード {result.returncode}）。")
+    except (OSError, subprocess.SubprocessError, common.DiscordError) as error:
+        log(f"一次請けを起こせませんでした（{type(error).__name__}）。")
+    finally:
+        os.remove(file.name)
+
+
+def log(message):
+    print(f"{stamp(now())} {message}", file=sys.stderr, flush=True)
+
+
+class RotatingLog:
+    """大きくなったら .1 に移して、新しく書き始めるログ。1 つのファイルは limit を超えない。"""
+
+    def __init__(self, path, limit=None):
+        self.path = path
+        self.limit = limit or LOG_MAX_BYTES
+        self.file = open(path, "ab")
+
+    def write(self, data):
+        while data:
+            room = self.limit - self.file.tell()
+            if room <= 0:
+                self.file.close()
+                os.replace(self.path, f"{self.path}.1")
+                self.file = open(self.path, "ab")
+                continue
+            self.file.write(data[:room])
+            data = data[room:]
+        self.file.flush()
+
+    def close(self):
+        self.file.close()
+
+
+def copy(stream, path, errors=None):
+    """子の出力を、決まった大きさの塊でログに写す。失敗は errors に入れて、親に伝える。"""
+    target = None
+    try:
+        target = RotatingLog(path)
+        while True:
+            data = os.read(stream.fileno(), CHUNK_BYTES)
+            if not data:
+                break
+            target.write(data)
+    except Exception as error:
+        if errors is not None:
+            errors.append(type(error).__name__)
+        # 子が書けずに止まらないよう、残りは読み捨てる。
+        with contextlib.suppress(OSError):
+            while os.read(stream.fileno(), CHUNK_BYTES):
+                pass
+    finally:
+        if target is not None:
+            target.close()
+        stream.close()
+
+
+def trim(path):
+    """launchd が書く自分のログは回せないので、起動のたびに大きすぎれば空にする。"""
+    try:
+        if os.path.getsize(path) > LOG_MAX_BYTES:
+            os.truncate(path, 0)
+    except OSError:
+        pass
+
+
+def run_listen(_args):
+    label = os.environ.get("XPC_SERVICE_NAME") or DEFAULT_LABEL
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    trim(os.path.join(LOG_DIR, SERVICE_LOG))
+    stopping = threading.Event()
+    child = None
+    copy_errors = []
+
+    def on_signal(number, _frame):
+        stopping.set()
+        if child is not None and child.poll() is None:
+            child.send_signal(number)
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, on_signal)
+    try:
+        child = subprocess.Popen([sys.executable, str(LISTEN)], cwd=str(common.DISCORD_DIR.parent),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if stopping.is_set():
+            # 子が決まる前に止めるよう言われていたら、ここで子に伝える。
+            child.send_signal(signal.SIGTERM)
+    except OSError as error:
+        log(f"受信係を起動できません（{type(error).__name__}）。")
+        code = 127
+    else:
+        threads = [
+            threading.Thread(target=copy, args=(child.stdout, os.path.join(LOG_DIR, OUT_LOG), copy_errors)),
+            threading.Thread(target=copy, args=(child.stderr, os.path.join(LOG_DIR, ERR_LOG), copy_errors)),
+        ]
+        for thread in threads:
+            thread.start()
+        code = child.wait()
+        for thread in threads:
+            thread.join()
+        if copy_errors:
+            log(f"受信係のログを書けませんでした（{'、'.join(copy_errors)}）。")
+            code = code or 1
+    if stopping.is_set():
+        log("止めるよう言われたので、受信係を止めました。")
+        return 0
+    if code == 0:
+        log("受信係が終わりました。launchd が起動し直します。")
+        return 0
+    log(f"受信係が終了コード {code} で止まりました。launchd が起動し直します。")
+    should, recent = update_failures()
+    if should:
+        notify(label, code, recent)
+    return 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, function, text in [
+        ("install", install, "LaunchAgent を入れる"),
+        ("uninstall", uninstall, "LaunchAgent を外す"),
+        ("status", status, "状態を見る"),
+        ("try", try_check, "別のラベルで、launchd の下で使えるかを確かめる"),
+        ("run", run_listen, "（launchd が呼ぶ）受信係を動かす"),
+        ("check", check, "（try が呼ぶ）使えるかを確かめる"),
+    ]:
+        sub = commands.add_parser(name, help=text)
+        sub.set_defaults(function=function)
+        if name in ("install", "uninstall", "status", "try"):
+            sub.add_argument("--label", default=DEFAULT_LABEL, help=f"launchd のラベル（省くと {DEFAULT_LABEL}）")
+        if name == "install":
+            sub.add_argument("--dry-run", action="store_true", help="入れずに、plist を表示するだけ")
+        if name == "try":
+            sub.add_argument("--timeout", type=int, default=120, help="終わるのを待つ秒数")
+    args = parser.parse_args(argv)
+    if os.geteuid() == 0 or os.geteuid() != os.getuid():
+        # root の LaunchDaemon にはしない。ログインのセッションでキーチェーンを読む前提のため。
+        print("エラー: root や、ほかのユーザーの権限では動かしません（sudo を付けずに実行してください）。",
+              file=sys.stderr)
+        return 1
+    if args.function is run_listen:
+        return run_listen(args)
+    return common.run_cli(args.function, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,5 +19,6 @@
     },
     "wake_limit": 10,
     "wake_window_minutes": 30
-  }
+  },
+  "service": {}
 }

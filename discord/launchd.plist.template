@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- 受信係（discord/listen）を launchd で動かすための LaunchAgent のひな形。
+     アットマークで囲んだ名前は discord/service install が、この Mac の値で埋める。このファイルを直接読み込まない。 -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>@LABEL@</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>@PYTHON@</string>
+    <string>@SERVICE@</string>
+    <string>@COMMAND@</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>@WORKDIR@</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>@PATH@</string>
+    <key>HOME</key>
+    <string>@HOME@</string>
+    <key>LANG</key>
+    <string>ja_JP.UTF-8</string>
+    <key>PYTHONIOENCODING</key>
+    <string>utf-8</string>
+    <key>ORCA_CLI_COMMAND</key>
+    <string>@ORCA_CLI@</string>
+    <!-- Orca の CLI は、送り主が決まらないと、そのとき手前にあるターミナルを送り主と推測する。
+         それを避けるため、固定の送り主の名前を渡す（Orca の CLI で、送り主の指定を省いたときに使われる変数）。 -->
+    <key>ORCA_TERMINAL_HANDLE</key>
+    <string>@SENDER@</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <@KEEP_ALIVE@/>
+  <!-- すぐ落ちるのを繰り返すときに、起動し直すまで待つ秒数。 -->
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>StandardOutPath</key>
+  <string>@LOG_DIR@/@LOG_NAME@</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG_DIR@/@LOG_NAME@</string>
+</dict>
+</plist>

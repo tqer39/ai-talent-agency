@@ -7,6 +7,7 @@
 | `say` | 指定したメンバーのボットとして、1 通投稿する（新しい話題のスレッドを立てる、スレッドの中に発言する） | ある |
 | `read` | チャンネルかスレッドの直近の会話と、スレッドの一覧を表示する | ある |
 | `listen` | Discord の新しい発言で、宛先のメンバーを Orca で起こす常駐の受信係 | ある |
+| `service` | 受信係を、この Mac の launchd（LaunchAgent）で動かす。入れる、外す、状態を見る | ある |
 
 「会議室」での会話は、話題ごとにスレッドを立てて、その中でする（2026-12-03、オーナーの決定）。チャンネルの直下に並ぶのは、スレッドの最初の 1 通（話題の提示）だけにする。
 
@@ -79,6 +80,7 @@ cp discord/config.example.json discord/config.local.json
 | `say_max_chars` | 1 通の文字数の上限。省くと 300。1 以上の整数 |
 | `thread_channels` | スレッドの中で会話するチャンネルの名前の一覧。省くと `["会議室"]` |
 | `listen` | 受信係の設定。中身は「受信係」の節にある |
+| `service` | 受信係が続けて止まったときに起こす相手。中身は「launchd で動かす」の節にある |
 
 ## 使い方
 
@@ -266,7 +268,7 @@ rate limit の扱いは `say`、`read` と同じ。既定の間隔だと、Disco
 
 ### 起動と停止
 
-Orca の中のターミナルで起動して、動かし続ける。Orca の CLI は、Orca のターミナルから呼ばないと送り主を決められず、送信を断る。Orca の外で起動すると、起動時に注意を表示する。
+ふだんは launchd で動かす（次の「launchd で動かす」の節）。手で動かすときは、Orca の中のターミナルで起動する。Orca の CLI は、送り主（`ORCA_TERMINAL_HANDLE` か `--from`）が決まらないと、そのとき手前にあるターミナルを送り主と推測するか、送信を断る。送り主の手がかりが無いまま起動すると、起動時に注意を表示する。
 
 ```sh
 discord/listen
@@ -309,7 +311,7 @@ discord/listen
 ### 受信係の限界
 
 - 起きるまでに、取りに行く間隔のぶん遅れる（既定で最大 10 秒ほど）。Gateway（WebSocket）は使っていない。
-- この Mac が起きていて、受信係を起動したターミナルと Orca が動いているあいだだけ働く。自動では起動しない。
+- この Mac が起きていて、ユーザーがログインしていて、Orca が動いているあいだだけ働く。launchd で動かしていれば、ログインしたときに起動し、止まっても起動し直す。
 - 見るのは新しい発言だけ。発言の編集、削除、リアクションでは起きない。
 - 返信先の発言が消されていると、返信による名指しは分からない。
 - `say` には返信（Discord の「返信」）の機能がない。`--reply-to` は、その発言のスレッドの中に投稿するだけで、Discord の返信にはならない。メンバーがほかのメンバーを名指しするときは、本文にメンション（`<@ユーザー ID>`）を書く。
@@ -318,6 +320,65 @@ discord/listen
 - 位置のファイルが無い起動で、最初のスレッドの一覧の取得に失敗し続けているあいだに作られたスレッドは、一覧が取れた時点で「前からあったスレッド」として扱い、それまでの発言では起こさない。
 - 上限に達していたとき、Orca の CLI が失敗したときの発言は、起こし直さない。オーナーが気づいたら、もう一度書く。
 - 別のマシンや別の OS ユーザーで受信係をもう 1 つ動かすと、同じ発言で二度起こす。排他が効くのは、同じマシンの同じ OS ユーザーの中だけ。
+
+## launchd で動かす
+
+`service` は、受信係を、この Mac の launchd の LaunchAgent（ログインしたユーザーの `gui/<uid>` のセッション）で動かす。Orca のターミナルの外で動くので、Orca の予定や Claude が起動し直さなくてよい。キーチェーンを読むため、root（LaunchDaemon）ではなく、ログインのセッションで動かす。`sudo` は使わない。
+
+```sh
+discord/service try        # 別のラベル（<ラベル>.check）で 1 回だけ、launchd の下で使えるかを確かめて外す
+discord/service install    # 入れる（--dry-run で、置く plist を表示するだけ）
+discord/service status     # 状態を見る
+discord/service uninstall  # 外す
+```
+
+- ラベルは `com.mujin-geinou.discord-listen`（`--label` で変えられる）。plist は `~/Library/LaunchAgents/<ラベル>.plist` に置く。
+- plist は、ひな形 `launchd.plist.template` を、`install` を実行した Mac の値（python と Orca の CLI のパス、リポジトリの場所、ホーム）で埋めて作る。この Mac 固有のパスは、リポジトリには入らない。
+- 受信係を動かすのは、`install` を実行したチェックアウト（そのチェックアウトの `discord/listen` と `discord/config.local.json`）。チェックアウトを動かしたり消したりしたら、残るチェックアウトで `install` し直す。
+- python は、`install` を実行したときの python（`discord/service` を動かした python）を使う。python を入れ替えたら、`install` し直す。
+- `try` は、python、設定ファイル、キーチェーン（`listen` と同じ読み方）、Discord（`GET /users/@me` だけ。書き込まない）、Orca の CLI（`orca bot list` で、設定のボットがあるか）を、launchd の下で確かめる。トークンは表示しない。本番の受信係には触らない。
+
+### launchd の下での環境
+
+launchd は、ターミナルの環境（PATH、Orca の環境変数）を渡さない。plist に次を書く。
+
+| 環境変数 | 値 | 理由 |
+| --- | --- | --- |
+| `PATH` | python と Orca の CLI のあるディレクトリ、`/usr/bin:/bin:/usr/sbin:/sbin` | `security`、`pgrep`、`orca` を見つけるため |
+| `ORCA_CLI_COMMAND` | Orca の CLI の絶対パス | `listen` と `service` は、この変数の CLI を呼ぶ |
+| `ORCA_TERMINAL_HANDLE` | `mujin-geinou-listen` | Orca の CLI の送り主。下に理由がある |
+| `LANG`、`PYTHONIOENCODING` | UTF-8 | 日本語のログを書くため |
+
+Orca の CLI は、送り主の手がかり（`ORCA_AGENT_SESSION_ID`、`ORCA_TERMINAL_HANDLE`、`--from`）が無いと、そのとき Orca で手前にあるターミナルを送り主と推測する。そのままだと、メンバーのボットからの返事が、無関係なターミナル（ほかのエージェントのことがある）に届きうる。そのため、どのターミナルの名前でもない固定の名前を送り主にする。Orca の再起動で変わらないので、作り直す必要もない。メンバーのボットからの返事は、誰も読まない受信箱に入る。
+
+### ログ
+
+`~/Library/Logs/mujin-geinou/` に書く。発言の本文とトークンは、もともと受信係が出さない。
+
+| ファイル | 中身 |
+| --- | --- |
+| `listen.out.log` | 受信係の標準出力（起こした相手など） |
+| `listen.err.log` | 受信係の標準エラー（失敗の理由） |
+| `service.log` | `service run` 自身の記録（受信係が止まった、一次請けを起こした） |
+| `check.log` | `try` の結果 |
+
+`listen.out.log` と `listen.err.log` は、1 MiB を超えたら `.1` に移し、1 世代だけ残す。`service.log` は launchd が開いているので回せない。起動のたびに、1 MiB を超えていれば空にする。
+
+### 止まったときに起きること
+
+- 受信係が止まると、launchd が起動し直す（KeepAlive）。すぐ落ちるのを繰り返すときは、30 秒あける（ThrottleInterval）。
+- 0 以外の終了コードで止まったとき（起動できなかったときを含む）だけ、失敗として数える。`launchctl` で止めたとき、SIGTERM で止めたときは数えない。数えた時刻は `~/Library/Caches/ai-talent-agency-discord/service-state.json` に持つ。
+- 10 分のあいだに 3 回失敗したら、設定ファイルの `service.notify_bot` のボット（一次請け）を、`orca orchestration send --type handoff` で起こす。`service.notify_chat` があれば、そのチャットに送る。起こすのは 1 時間に 1 回まで。`service.notify_bot` が無ければ、起こさずに `service.log` に書くだけ。
+- 起こす文面には、`listen.err.log` の末尾 20 行を付ける。「」の中（スレッドの名前など、Discord から来る外部の入力）と、トークンらしい長い文字列は伏せる。
+- 受信係が 2 つ同時に動こうとすると、後のほうが「すでに動いています」で止まる。launchd の下のほうなら、これも失敗に数える（手で動かしている受信係を止め忘れたときに、知らせが来る）。
+- python そのものが起動できないなど、`service run` が動けないときは、数えることも起こすこともできない。`discord/service status` の「launchd: last exit code」で分かる。
+
+```json
+"service": {
+  "notify_bot": "<一次請けの Orca のボット名>",
+  "notify_chat": "<Orca のチャットの ID>"
+}
+```
 
 ## トークンの守り
 
@@ -349,7 +410,10 @@ HTTP、キーチェーン、Orca の CLI を差し替えるので、実際の Di
 | `say` | 発言する |
 | `read` | 読む |
 | `listen` | 起こす（受信係） |
+| `service` | 受信係を launchd で動かす |
+| `launchd.plist.template` | LaunchAgent の plist のひな形 |
 | `discord_common.py` | 3 つが共有する部品（HTTP、設定、トークンの取得、スレッドの一覧と指定） |
 | `config.example.json` | 設定ファイルの見本 |
 | `test_discord.py` | `say`、`read`、共有する部品のテスト |
 | `test_listen.py` | `listen` のテスト |
+| `test_service.py` | `service` のテスト（launchctl と Orca の CLI は偽物） |

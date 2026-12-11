@@ -145,16 +145,20 @@ def render(label, command, keep_alive, log_name, python, orca):
 
 # launchctl print が「そのジョブは無い」ときに返す終了コード（この Mac の launchctl で確かめた）。
 NOT_FOUND = 113
-# bootout の直後は、launchd が前のジョブをまだ片付けていて、print が 0 を返し、
-# bootstrap が終了コード 5（Input/output error）になることがある。消えるまで上限つきで待ち、
-# 5 なら短い間隔でやり直す。
-BUSY = 5
+# この Mac では、bootout の直後に print がまだ 0 を返し、bootstrap が終了コード 5
+# （errno の EIO。原因は launchctl が保証しない）で失敗したことがある。十数秒あとには通った。
+# 消えるまで経過時間で上限つきで待ち、5 だけは短い間隔で数回やり直す。
+RETRYABLE = 5
 GONE_WAIT_SECONDS = 10
 BOOTSTRAP_ATTEMPTS = 5
 
 
 def pause(seconds):
     time.sleep(seconds)
+
+
+def monotonic():
+    return time.monotonic()
 
 
 def loaded(label):
@@ -221,20 +225,23 @@ def bootout(label):
         raise common.DiscordError(
             f"launchctl bootout が終了コード {result.returncode} で失敗しました: {result.stderr.strip()[:200]}"
         )
-    for _ in range(GONE_WAIT_SECONDS * 2):
-        if not loaded(label):
-            break
-        pause(0.5)
     return True
 
 
+def wait_gone(label):
+    """launchd が外したジョブを片付け終えるまで、上限つきで待つ。待ちきれなくても先へ進む。"""
+    deadline = monotonic() + GONE_WAIT_SECONDS
+    while loaded(label) and monotonic() < deadline:
+        pause(0.5)
+
+
 def bootstrap(path):
-    """登録する。launchd が前のジョブを片付けている途中（終了コード 5）なら、数回やり直す。"""
+    """登録する。終了コード 5 なら、数回やり直す。"""
     for attempt in range(BOOTSTRAP_ATTEMPTS):
         if attempt:
             pause(1)
         result = launchctl("bootstrap", domain(), path)
-        if result.returncode != BUSY:
+        if result.returncode != RETRYABLE:
             break
     return result
 
@@ -253,45 +260,64 @@ def load(label, text):
         raise common.DiscordError(f"plist を書けません（{error.strerror}）。前の登録はそのままです。") from None
     try:
         was_loaded = bootout(label)
-    except common.DiscordError:
-        os.remove(staged)
+    except BaseException:
+        # まだ何も変えていない（外せなかったか、外す前に止まった）。
+        remove_quietly(staged)
         raise
+    # ここから先は前の登録を外したあと。失敗しても中断されても、できる限り前の版に戻す。
+    replaced = False
     try:
+        if was_loaded:
+            wait_gone(label)
         os.replace(staged, path)
+        replaced = True
+        result = bootstrap(path)
+        if result.returncode == 0:
+            return path
+        reason = f"launchctl bootstrap が終了コード {result.returncode} で失敗しました: {result.stderr.strip()[:200]}"
+    except common.DiscordError as error:
+        reason = str(error).removesuffix("何も変えていません。").rstrip("。")
     except OSError as error:
-        with contextlib.suppress(OSError):
-            os.remove(staged)
-        if not was_loaded:
-            note = "前の plist はそのままです。"
-        elif bootstrap(path).returncode == 0:
-            note = "前の登録に戻しました。"
-        else:
-            note = "前の登録を戻せず、登録が外れたままです。discord/service status で確かめてください。"
-        raise common.DiscordError(f"plist を置き換えられません（{error.strerror}）。{note}") from None
-    result = bootstrap(path)
-    if result.returncode == 0:
-        return path
-    restored = "前の plist は無かったので、置いた plist を消しました。"
+        reason = f"plist を置き換えられません（{error.strerror}）"
+    except BaseException:
+        print(f"中断しました。{restore(path, old, was_loaded, replaced, staged)}", file=sys.stderr)
+        raise
+    raise common.DiscordError(f"{reason}。{restore(path, old, was_loaded, replaced, staged)}") from None
+
+
+def remove_quietly(path):
+    with contextlib.suppress(OSError):
+        os.remove(path)
+
+
+def restore(path, old, was_loaded, replaced, staged):
+    """前の plist と登録に戻し、どうなったかを 1 文で返す。"""
+    remove_quietly(staged)
     try:
-        if old is None:
-            os.remove(path)
-        else:
-            write_file(path, old)
-            if was_loaded and bootstrap(path).returncode != 0:
-                raise OSError("bootstrap")
-            restored = "前の plist と登録に元に戻しました。"
+        if replaced:
+            if old is None:
+                os.remove(path)
+            else:
+                write_file(path, old)
+        if not was_loaded:
+            if not replaced:
+                return "前の plist はそのままです。"
+            if old is None:
+                return "前の plist は無かったので、置いた plist を消しました。"
+            return "前の plist に戻しました。"
+        if old is not None and bootstrap(path).returncode == 0:
+            return "前の plist と登録に戻しました。"
     except OSError:
-        restored = "元に戻せませんでした。discord/service status で確かめてください。"
-    raise common.DiscordError(
-        f"launchctl bootstrap が終了コード {result.returncode} で失敗しました: "
-        f"{result.stderr.strip()[:200]}。{restored}"
-    )
+        pass
+    return "前の登録を外したあと、元に戻せませんでした。登録が外れたままかもしれません。discord/service status で確かめてください。"
 
 
 def unload(label):
     """登録を外してから plist を消す。外せなかったら、plist を残してエラーにする。"""
     check_existing(label, plist_path(label))  # リンクと、ほかのジョブの plist は触らない
     unloaded = bootout(label)
+    if unloaded:
+        wait_gone(label)
     path = plist_path(label)
     removed = False
     if os.path.exists(path):

@@ -302,7 +302,7 @@ class FakeLaunchd:
                 return subprocess.CompletedProcess(args, 5, "", "Bootstrap failed: 5: Input/output error")
         if verb in self.fail:
             code = self.fail[verb]
-            if verb == "bootstrap" and isinstance(code, list):
+            if isinstance(code, list):
                 code = code.pop(0) if code else 0
             if code:
                 return subprocess.CompletedProcess(args, code, "", "Input/output error")
@@ -334,12 +334,22 @@ class LaunchctlTest(Temporary):
 
     def setUp(self):
         super().setUp()
-        self.pause = mock.Mock()
-        for target, value in {"orca_cli": mock.Mock(return_value="/bin/orca"), "pause": self.pause}.items():
+        # pause は眠らず、偽の時計を進める。
+        self.clock = [0.0]
+        self.pause = mock.Mock(side_effect=self.advance)
+        targets = {
+            "orca_cli": mock.Mock(return_value="/bin/orca"),
+            "pause": self.pause,
+            "monotonic": lambda: self.clock[0],
+        }
+        for target, value in targets.items():
             patcher = mock.patch.object(service, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.path = os.path.join(service.PLIST_DIR, f"{self.LABEL}.plist")
+
+    def advance(self, seconds):
+        self.clock[0] += seconds
 
     def fake(self, **kwargs):
         launchd = FakeLaunchd(**kwargs)
@@ -412,7 +422,7 @@ class LaunchctlTest(Temporary):
         old = self.old_install()
         attempts = service.BOOTSTRAP_ATTEMPTS
         launchd = self.fake(loaded=[self.LABEL], fail={"bootstrap": [5] * attempts})
-        with self.assertRaisesRegex(common.DiscordError, "終了コード 5.*元に戻しました"):
+        with self.assertRaisesRegex(common.DiscordError, "終了コード 5.*前の plist と登録に戻しました"):
             service.install(self.args())
         # 入れる版で上限まで、戻す版で 1 回。
         self.assertEqual(len(self.bootstraps(launchd)), attempts + 1)
@@ -423,7 +433,7 @@ class LaunchctlTest(Temporary):
         old = self.old_install()
         attempts = service.BOOTSTRAP_ATTEMPTS
         launchd = self.fake(loaded=[self.LABEL], fail={"bootstrap": [5] * (attempts + 2)})
-        with self.assertRaisesRegex(common.DiscordError, "終了コード 5.*元に戻しました"):
+        with self.assertRaisesRegex(common.DiscordError, "終了コード 5.*前の plist と登録に戻しました"):
             service.install(self.args())
         self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
         self.assertEqual(launchd.loaded, {self.LABEL})
@@ -434,6 +444,67 @@ class LaunchctlTest(Temporary):
         with self.assertRaisesRegex(common.DiscordError, "終了コード 5"):
             service.install(self.args())
         self.assertLess(len(launchd.calls), 100)
+
+    def assert_old_one_is_back(self, old, launchd):
+        self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
+        self.assertEqual(launchd.loaded, {self.LABEL})
+        self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
+
+    def test_print_error_after_bootout_restores_the_old_one(self):
+        # レビューの反例: bootout が通ったあとの print が 5 や 127 だと、登録が外れたまま
+        # 「何も変えていません」と出ていた。
+        for code in (5, 127):
+            with self.subTest(code=code):
+                old = self.old_install()
+                launchd = self.fake(loaded=[self.LABEL], fail={"print": [0, code]})
+                with self.assertRaises(common.DiscordError) as caught:
+                    service.install(self.args())
+                self.assertNotIn("何も変えていません", str(caught.exception))
+                self.assertIn("前の plist と登録に戻しました", str(caught.exception))
+                self.assert_old_one_is_back(old, launchd)
+
+    def test_failed_recovery_after_bootout_says_so(self):
+        self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], fail={"print": [0, 5], "bootstrap": [1]})
+        with self.assertRaises(common.DiscordError) as caught:
+            service.install(self.args())
+        self.assertNotIn("何も変えていません", str(caught.exception))
+        self.assertNotIn("戻しました", str(caught.exception))
+        self.assertIn("登録が外れたまま", str(caught.exception))
+        self.assertEqual(launchd.loaded, set())
+        self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
+
+    def test_interrupt_while_waiting_restores_the_old_one(self):
+        old = self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], linger=3)
+        self.pause.side_effect = [KeyboardInterrupt] + [None] * 20
+        with mock.patch("sys.stderr"), self.assertRaises(KeyboardInterrupt):
+            service.install(self.args())
+        self.assert_old_one_is_back(old, launchd)
+
+    def test_interrupt_while_retrying_bootstrap_restores_the_old_one(self):
+        old = self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], fail={"bootstrap": [5]})
+        self.pause.side_effect = [KeyboardInterrupt] + [None] * 20
+        with mock.patch("sys.stderr"), self.assertRaises(KeyboardInterrupt):
+            service.install(self.args())
+        self.assert_old_one_is_back(old, launchd)
+
+    def test_wait_is_capped_by_elapsed_time(self):
+        # print が 1 回 2 秒かかっても、待つのは経過時間で 10 秒まで。
+        self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], linger=10**6)
+        real_call = launchd.__call__
+
+        def slow(*args):
+            if args[0] == "print":
+                self.advance(2)
+            return real_call(*args)
+
+        with mock.patch.object(service, "launchctl", slow), self.assertRaises(common.DiscordError):
+            service.install(self.args())
+        prints = [call for call in launchd.calls if call[0] == "print"]
+        self.assertLessEqual(len(prints), 2 + service.GONE_WAIT_SECONDS // 2 + 1)
 
     def test_dry_run_changes_nothing(self):
         launchd = self.fake()
@@ -446,7 +517,7 @@ class LaunchctlTest(Temporary):
     def test_bootstrap_failure_restores_the_old_one(self):
         old = self.old_install()
         launchd = self.fake(loaded=[self.LABEL], fail={"bootstrap": [1]})
-        with self.assertRaisesRegex(common.DiscordError, "終了コード 1.*元に戻しました"):
+        with self.assertRaisesRegex(common.DiscordError, "終了コード 1.*前の plist と登録に戻しました"):
             service.install(self.args())
         self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
         self.assertEqual(launchd.loaded, {self.LABEL})
@@ -496,7 +567,7 @@ class LaunchctlTest(Temporary):
             return real_replace(source, target)
 
         with mock.patch.object(service.os, "replace", failing_replace):
-            with self.assertRaisesRegex(common.DiscordError, "前の登録に戻しました"):
+            with self.assertRaisesRegex(common.DiscordError, "前の plist と登録に戻しました"):
                 service.install(self.args())
         self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
         self.assertEqual(launchd.loaded, {self.LABEL})
@@ -513,7 +584,7 @@ class LaunchctlTest(Temporary):
             return real_replace(source, target)
 
         with mock.patch.object(service.os, "replace", failing_replace):
-            with self.assertRaisesRegex(common.DiscordError, "前の登録に戻しました"):
+            with self.assertRaisesRegex(common.DiscordError, "前の plist と登録に戻しました"):
                 service.install(self.args())
         self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
         self.assertEqual(launchd.loaded, {self.LABEL})

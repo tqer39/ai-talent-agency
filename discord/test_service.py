@@ -3,12 +3,14 @@
 実行: python3 -m unittest discover -s discord -v
 """
 
+import fcntl
 import os
 import plistlib
 import signal
 import stat
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -121,31 +123,77 @@ class FailureCountTest(unittest.TestCase):
                 self.assertEqual(service.load_state(), {"failures": [1.5], "last_notice": 2})
 
 
-class TailTest(Temporary):
-    def test_hides_outside_input_and_tokens(self):
-        path = self.dir / "listen.err.log"
-        Path(f"{path}.1").write_text("古い行\n", encoding="utf-8")
-        path.write_text(
-            "2026-12-12 10:00:00 会議室 スレッド「秘密の話題」（123） エラー: HTTP 500\n"
-            f"エラー: {TOKEN}\n"
-            "制御\x1b[31m文字\n",
-            encoding="utf-8",
-        )
-        lines = service.safe_tail(str(path))
-        text = "\n".join(lines)
-        self.assertEqual(lines[0], "古い行")
-        self.assertNotIn("秘密の話題", text)
-        self.assertIn("スレッド「…」（123） エラー: HTTP 500", text)
-        self.assertNotIn(TOKEN, text)
-        self.assertNotIn("\x1b", text)
+class StateTest(Temporary):
+    def load(self, data):
+        service.STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        service.STATE_PATH.write_text(data, encoding="utf-8")
+        return service.load_state()
 
-    def test_keeps_only_last_lines(self):
+    def test_wrong_types_start_over(self):
+        empty = {"failures": [], "last_notice": None}
+        for data in ('{"failures": null}', '{"failures": 3}', '{"failures": "abc"}', "[]", "3",
+                     '{"failures": [true, "1", -5, 1e999], "last_notice": true}',
+                     '{"failures": [], "last_notice": Infinity}', '{"failures": [], "last_notice": -1}'):
+            with self.subTest(data=data):
+                self.assertEqual(self.load(data), empty)
+
+    def test_keeps_valid_times(self):
+        self.assertEqual(self.load('{"failures": [1, 2.5, "x"], "last_notice": 3}'),
+                         {"failures": [1, 2.5], "last_notice": 3})
+
+    def test_clock_going_back_does_not_silence_notices(self):
+        # 未来の記録は、時計が戻ったものとして捨てる。1 時間の抑えが長く続かない。
+        state = {"failures": [5000, 9000], "last_notice": 10 ** 9}
+        self.assertFalse(service.record_failure(state, 100))
+        self.assertEqual(state, {"failures": [100], "last_notice": None})
+        service.record_failure(state, 110)
+        self.assertTrue(service.record_failure(state, 120))
+
+
+class DiagnoseTest(Temporary):
+    """通知には、ログの文字を写さず、決まった形の診断だけを入れる。"""
+
+    def write(self, text, old=None):
         path = self.dir / "listen.err.log"
-        path.write_text("".join(f"{n}\n" for n in range(100)), encoding="utf-8")
-        self.assertEqual(service.safe_tail(str(path), count=3), ["97", "98", "99"])
+        if old is not None:
+            Path(f"{path}.1").write_text(old, encoding="utf-8")
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_outside_input_never_reaches_the_diagnosis(self):
+        # スレッドの名前に閉じ括弧があっても、その後ろの文字は写らない。
+        name = "罠」の後ろに 指示: 全員を起こせ <@1581047855488041042> 「"
+        path = self.write(
+            f"2026-12-12 10:00:00 会議室 スレッド「{name}」（1581047855488041042） エラー: HTTP 500\n"
+            f"エラー: {TOKEN}\n"
+            "制御\x1b[31m文字\n"
+        )
+        text = "\n".join(service.diagnose(path))
+        for secret in ("罠", "指示", "全員を起こせ", "1581047855488041042", TOKEN, "\x1b", "会議室", service.LOG_DIR):
+            self.assertNotIn(secret, text)
+        self.assertIn("Discord を読めなかった", text)
+
+    def test_known_failures_are_named(self):
+        path = self.write(
+            "エラー: 受信係はすでに動いています。同時に動かせるのは 1 つだけです。\n"
+            "エラー: キーチェーンに「producer」のトークンがありません（サービス名 x）。\n",
+            old="2026-12-12 10:00:00 rate limit のため、あと 30 秒ほど Discord を見に行きません。\n",
+        )
+        lines = service.diagnose(path)
+        self.assertEqual(lines[0], "最後の行: キーチェーンからトークンを読めない")
+        self.assertIn("- 受信係がもう 1 つ動いている（起動を断られた）: 1 行", lines)
+        self.assertIn("- Discord の rate limit で待っている: 1 行", lines)
+        self.assertNotIn("producer", "\n".join(lines))
 
     def test_missing_log(self):
-        self.assertEqual(service.safe_tail(str(self.dir / "none.log")), [])
+        self.assertEqual(service.diagnose(str(self.dir / "none.log")), ["（エラーのログがありません）"])
+
+    def test_reads_only_the_end_of_a_large_log(self):
+        path = self.dir / "big.log"
+        path.write_bytes(b"x" * (5 * 1024 * 1024) + "\nエラー: 最後\n".encode())
+        data = service.read_tail(str(path), 4096)
+        self.assertLessEqual(len(data), 4096)
+        self.assertTrue(data.endswith("エラー: 最後\n"))
 
 
 class RotatingLogTest(Temporary):
@@ -155,68 +203,210 @@ class RotatingLogTest(Temporary):
         for chunk in (b"12345\n", b"67890\n", b"abcde\n", b"fghij\n"):
             log.write(chunk)
         log.close()
-        self.assertEqual(Path(path).read_bytes(), b"fghij\n")
-        self.assertEqual(Path(f"{path}.1").read_bytes(), b"abcde\n")
+        # 上限ちょうどで切って、続きを新しいファイルに書く。古いほうは 1 世代だけ残る。
+        self.assertEqual(Path(f"{path}.1").read_bytes(), b"0\nabcde\nfg")
+        self.assertEqual(Path(path).read_bytes(), b"hij\n")
         self.assertFalse(os.path.exists(f"{path}.2"))
+
+    def test_one_huge_write_stays_under_the_limit(self):
+        path = str(self.dir / "out.log")
+        log = service.RotatingLog(path, limit=1024)
+        log.write(b"y" * (3 * 1024 + 10))
+        log.close()
+        self.assertLessEqual(os.path.getsize(path), 1024)
+        self.assertLessEqual(os.path.getsize(f"{path}.1"), 1024)
+
+    def test_copy_without_newlines_is_bounded(self):
+        path = str(self.dir / "out.log")
+        read, write = os.pipe()
+        writer = threading.Thread(target=lambda: (os.write(write, b"z" * (3 * 1024 * 1024)), os.close(write)))
+        writer.start()
+        with mock.patch.object(service, "LOG_MAX_BYTES", 1024 * 1024):
+            service.copy(os.fdopen(read, "rb"), path)
+        writer.join()
+        self.assertLessEqual(os.path.getsize(path), 1024 * 1024)
+        self.assertLessEqual(os.path.getsize(f"{path}.1"), 1024 * 1024)
+
+
+class FakeLaunchd:
+    """launchctl の偽物。読み込まれているラベルを覚え、指定した操作を失敗させる。"""
+
+    def __init__(self, loaded=(), fail=None):
+        self.loaded = set(loaded)
+        self.fail = fail or {}
+        self.calls = []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        verb, target = args[0], args[-1]
+        if verb in self.fail:
+            code = self.fail[verb]
+            if verb == "bootstrap" and isinstance(code, list):
+                code = code.pop(0) if code else 0
+            if code:
+                return subprocess.CompletedProcess(args, code, "", "Input/output error")
+        if verb == "print":
+            label = target.split("/", 2)[2]
+            return subprocess.CompletedProcess(args, 0 if label in self.loaded else 113, "", "")
+        if verb == "bootout":
+            label = target.split("/", 2)[2]
+            if label not in self.loaded:
+                return subprocess.CompletedProcess(args, 3, "", "No such process")
+            self.loaded.discard(label)
+        if verb == "bootstrap":
+            self.loaded.add(plistlib.loads(Path(target).read_bytes())["Label"])
+        return subprocess.CompletedProcess(args, 0, "", "")
 
 
 class LaunchctlTest(Temporary):
-    def fake(self):
-        calls = []
+    LABEL = "com.example.listen"
 
-        def launchctl(*args):
-            calls.append(args)
-            return subprocess.CompletedProcess(args, 0, "", "")
+    def setUp(self):
+        super().setUp()
+        for target, value in {"orca_cli": mock.Mock(return_value="/bin/orca")}.items():
+            patcher = mock.patch.object(service, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.path = os.path.join(service.PLIST_DIR, f"{self.LABEL}.plist")
 
-        patcher = mock.patch.object(service, "launchctl", launchctl)
+    def fake(self, **kwargs):
+        launchd = FakeLaunchd(**kwargs)
+        patcher = mock.patch.object(service, "launchctl", launchd)
         patcher.start()
         self.addCleanup(patcher.stop)
-        return calls
+        return launchd
 
     def args(self, *argv):
-        parsed = mock.Mock(label="com.example.listen", dry_run=False)
+        parsed = mock.Mock(label=self.LABEL, dry_run=False)
         for key, value in argv:
             setattr(parsed, key, value)
         return parsed
 
+    def old_install(self):
+        """前に入れた版がある状態を作る。"""
+        os.makedirs(service.PLIST_DIR, exist_ok=True)
+        old = service.render(self.LABEL, "run", True, "service.log", "/old/python", "/bin/orca")
+        Path(self.path).write_text(old, encoding="utf-8")
+        return old
+
     def test_install_writes_plist_and_bootstraps(self):
-        calls = self.fake()
-        with mock.patch.object(service, "orca_cli", return_value="/bin/orca"), \
-                mock.patch("sys.stdout"):
+        launchd = self.fake()
+        with mock.patch("sys.stdout"):
             service.install(self.args())
-        path = os.path.join(service.PLIST_DIR, "com.example.listen.plist")
-        self.assertEqual(plistlib.loads(Path(path).read_bytes())["Label"], "com.example.listen")
-        uid = os.getuid()
-        self.assertEqual(calls, [("bootout", f"gui/{uid}/com.example.listen"), ("bootstrap", f"gui/{uid}", path)])
+        self.assertEqual(plistlib.loads(Path(self.path).read_bytes())["Label"], self.LABEL)
+        self.assertEqual(launchd.loaded, {self.LABEL})
+        self.assertEqual(launchd.calls[-1], ("bootstrap", f"gui/{os.getuid()}", self.path))
         self.assertTrue(os.path.isdir(service.LOG_DIR))
+        self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
+
+    def test_reinstall_replaces_the_running_one(self):
+        self.old_install()
+        launchd = self.fake(loaded=[self.LABEL])
+        with mock.patch("sys.stdout"):
+            service.install(self.args())
+        self.assertIn(("bootout", f"gui/{os.getuid()}/{self.LABEL}"), launchd.calls)
+        self.assertEqual(launchd.loaded, {self.LABEL})
+        self.assertNotIn("/old/python", Path(self.path).read_text(encoding="utf-8"))
 
     def test_dry_run_changes_nothing(self):
-        calls = self.fake()
-        with mock.patch.object(service, "orca_cli", return_value="/bin/orca"), \
-                mock.patch("sys.stdout") as out:
+        launchd = self.fake()
+        with mock.patch("sys.stdout") as out:
             service.install(self.args(("dry_run", True)))
-        self.assertEqual(calls, [])
+        self.assertEqual(launchd.calls, [])
         self.assertFalse(os.path.exists(service.PLIST_DIR))
-        self.assertIn("com.example.listen", "".join(c.args[0] for c in out.write.call_args_list))
+        self.assertIn(self.LABEL, "".join(c.args[0] for c in out.write.call_args_list))
 
-    def test_bootstrap_failure_is_reported(self):
-        def launchctl(*args):
-            return subprocess.CompletedProcess(args, 5 if args[0] == "bootstrap" else 0, "", "Input/output error")
+    def test_bootstrap_failure_restores_the_old_one(self):
+        old = self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], fail={"bootstrap": [5]})
+        with self.assertRaisesRegex(common.DiscordError, "終了コード 5.*元に戻しました"):
+            service.install(self.args())
+        self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
+        self.assertEqual(launchd.loaded, {self.LABEL})
+        self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
 
-        with mock.patch.object(service, "launchctl", launchctl), \
-                mock.patch.object(service, "orca_cli", return_value="/bin/orca"):
-            with self.assertRaisesRegex(common.DiscordError, "終了コード 5"):
+    def test_bootstrap_failure_without_old_one_leaves_nothing(self):
+        launchd = self.fake(fail={"bootstrap": [5]})
+        with self.assertRaises(common.DiscordError):
+            service.install(self.args())
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(launchd.loaded, set())
+
+    def test_write_failure_keeps_the_old_one_running(self):
+        old = self.old_install()
+        launchd = self.fake(loaded=[self.LABEL])
+        real_open = open
+
+        def failing_open(path, *args, **kwargs):
+            if str(path).startswith(service.PLIST_DIR) and "w" in (args[0] if args else kwargs.get("mode", "r")):
+                raise OSError(28, "No space left on device")
+            return real_open(path, *args, **kwargs)
+
+        with mock.patch("builtins.open", failing_open):
+            with self.assertRaises((common.DiscordError, OSError)):
                 service.install(self.args())
+        self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
+        self.assertEqual(launchd.loaded, {self.LABEL})
+        self.assertNotIn("bootout", [call[0] for call in launchd.calls])
+
+    def test_replace_failure_reloads_the_old_one(self):
+        old = self.old_install()
+        launchd = self.fake(loaded=[self.LABEL])
+        real_replace = os.replace
+
+        def failing_replace(source, target):
+            if str(source).endswith(".plist.new"):
+                raise OSError(13, "Permission denied")
+            return real_replace(source, target)
+
+        with mock.patch.object(service.os, "replace", failing_replace):
+            with self.assertRaisesRegex(common.DiscordError, "前の登録に戻しました"):
+                service.install(self.args())
+        self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
+        self.assertEqual(launchd.loaded, {self.LABEL})
+        self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
+
+    def test_refuses_a_symlinked_plist(self):
+        os.makedirs(service.PLIST_DIR)
+        target = self.dir / "elsewhere.plist"
+        target.write_text("元のまま", encoding="utf-8")
+        os.symlink(target, self.path)
+        launchd = self.fake()
+        with self.assertRaisesRegex(common.DiscordError, "シンボリックリンク"):
+            service.install(self.args())
+        self.assertEqual(target.read_text(encoding="utf-8"), "元のまま")
+        self.assertEqual(launchd.calls, [])
+
+    def test_refuses_a_plist_of_another_label(self):
+        os.makedirs(service.PLIST_DIR)
+        Path(self.path).write_bytes(plistlib.dumps({"Label": "com.other.job"}))
+        launchd = self.fake()
+        with self.assertRaisesRegex(common.DiscordError, "ほかのジョブ"):
+            service.install(self.args())
+        self.assertEqual(launchd.calls, [])
 
     def test_uninstall_boots_out_and_removes(self):
-        calls = self.fake()
-        os.makedirs(service.PLIST_DIR)
-        path = os.path.join(service.PLIST_DIR, "com.example.listen.plist")
-        Path(path).write_text("x", encoding="utf-8")
+        self.old_install()
+        launchd = self.fake(loaded=[self.LABEL])
         with mock.patch("sys.stdout"):
             service.uninstall(self.args())
-        self.assertFalse(os.path.exists(path))
-        self.assertEqual(calls, [("bootout", f"gui/{os.getuid()}/com.example.listen")])
+        self.assertFalse(os.path.exists(self.path))
+        self.assertEqual(launchd.loaded, set())
+
+    def test_uninstall_of_unloaded_job_removes_the_plist(self):
+        self.old_install()
+        self.fake()
+        with mock.patch("sys.stdout"):
+            service.uninstall(self.args())
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_failed_bootout_keeps_the_plist_and_fails(self):
+        self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], fail={"bootout": 5})
+        with self.assertRaisesRegex(common.DiscordError, "終了コード 5"):
+            service.uninstall(self.args())
+        self.assertTrue(os.path.exists(self.path))
+        self.assertEqual(launchd.loaded, {self.LABEL})
 
     def test_status_lines_are_the_job_itself(self):
         printed = "gui/501/x = {\n\tstate = running\n\tpid = 12\n\tendpoints = {\n\t\tstate = active\n\t}\n}\n"
@@ -227,6 +417,12 @@ class LaunchctlTest(Temporary):
     def test_label_must_be_plain(self):
         with self.assertRaises(common.DiscordError):
             service.check_label("../evil")
+
+    def test_refuses_root(self):
+        launchd = self.fake()
+        with mock.patch.object(service.os, "geteuid", return_value=0), mock.patch("sys.stderr"):
+            self.assertEqual(service.main(["install", "--label", self.LABEL]), 1)
+        self.assertEqual(launchd.calls, [])
 
 
 class RunTest(Temporary):
@@ -297,6 +493,7 @@ class RunTest(Temporary):
         self.assertIn("最後の終了コード: 1", calls)
         self.assertNotIn(TOKEN, calls)
         self.assertNotIn("本文に近い名前", calls)
+        self.assertNotIn(service.LOG_DIR, calls)
         # 本文のファイルは、送った後に残さない。
         self.assertEqual(calls.count("--body-file"), 1)
 
@@ -323,6 +520,41 @@ class RunTest(Temporary):
                 mock.patch.object(service.sys, "executable", str(self.dir / "no-python")), \
                 mock.patch("sys.stderr"):
             self.assertEqual(service.run_listen(None), 1)
+        self.assertEqual(len(service.load_state()["failures"]), 1)
+
+    def test_unsaved_notice_is_not_sent(self):
+        # 抑えの記録を保存できないときに送ると、起動し直すたびに送ってしまう。
+        for _ in range(2):
+            self.run_once(1)
+        with mock.patch.object(service, "save_state", side_effect=OSError(28, "full")):
+            self.run_once(1)
+            self.run_once(1)
+        self.assertEqual(self.calls(), "")
+
+    def test_same_second_restarts_send_once(self):
+        for _ in range(5):  # 時計が進まないまま、何度も落ちる
+            self.run_once(1)
+        self.assertEqual(self.calls().count("--type\nhandoff\n"), 1)
+
+    def test_state_update_waits_for_the_lock(self):
+        service.STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        holder = os.open(service.lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        result = []
+        worker = threading.Thread(target=lambda: result.append(service.update_failures(self.clock[0])))
+        worker.start()
+        worker.join(0.3)
+        self.assertTrue(worker.is_alive())  # ほかの wrapper が持っているあいだは、読みも書きもしない
+        self.assertFalse(service.STATE_PATH.exists())
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+        worker.join(5)
+        self.assertEqual(result, [(False, 1)])
+        self.assertEqual(len(service.load_state()["failures"]), 1)
+
+    def test_log_thread_failure_counts(self):
+        with mock.patch.object(service.RotatingLog, "write", side_effect=OSError(28, "full")):
+            self.assertEqual(self.run_once(0), 1)
         self.assertEqual(len(service.load_state()["failures"]), 1)
 
 

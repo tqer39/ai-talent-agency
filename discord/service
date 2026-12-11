@@ -10,7 +10,10 @@
 """
 
 import argparse
+import contextlib
+import fcntl
 import json
+import math
 import os
 import plistlib
 import pwd
@@ -47,13 +50,27 @@ FAILURE_WINDOW_SECONDS = 10 * 60
 FAILURE_THRESHOLD = 3
 # 同じ失敗で何度も起こさないよう、一次請けを起こすのは、この秒数に 1 回まで。
 NOTICE_INTERVAL_SECONDS = 60 * 60
-TAIL_LINES = 20
+# 診断のために読むのは、エラーのログの末尾のこれだけ（ファイル全体は読まない）。
+TAIL_BYTES = 64 * 1024
+TAIL_LINES = 50
+# ログを写す塊の大きさ。行の長さに頼らない。
+CHUNK_BYTES = 64 * 1024
 ORCA_TIMEOUT_SECONDS = 60
 SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-# トークンらしい長い文字列（Discord の ID は 20 桁ほどなので、残る）。
-TOKENISH = re.compile(r"[A-Za-z0-9_.\-]{40,}")
-# 「」の中は、スレッドの名前など、Discord から来る外部の入力。
-QUOTED = re.compile(r"「[^」]*」")
+# エラーのログの行を、決まった種類に分ける。通知には種類の名前と数だけを入れ、ログの文字は写さない。
+# ログには、スレッドの名前など Discord から来る外部の入力が混ざるため（閉じ括弧を含む名前もありうる）。
+# 上から順に当てはめる。listen と discord_common が出す決まった文言で見分ける。
+DIAGNOSES = [
+    ("受信係はすでに動いています", "受信係がもう 1 つ動いている（起動を断られた）"),
+    ("キーチェーン", "キーチェーンからトークンを読めない"),
+    ("設定ファイル", "設定ファイルの問題"),
+    ("rate limit", "Discord の rate limit で待っている"),
+    ("を起こせません", "Orca の CLI でメンバーを起こせなかった"),
+    ("想定外の失敗", "想定外の失敗"),
+    ("エラー:", "Discord を読めなかった"),
+    ("見張りを始めます", "見張りを始めた"),
+    ("見張りを終わります", "見張りを終えた"),
+]
 
 
 def now():
@@ -120,29 +137,108 @@ def render(label, command, keep_alive, log_name, python, orca):
     return text
 
 
+def loaded(label):
+    return launchctl("print", f"{domain()}/{label}").returncode == 0
+
+
+def check_existing(label, path):
+    """置き換える plist が、このラベルのものかを確かめる。ほかのものは触らない。"""
+    if os.path.islink(path):
+        raise common.DiscordError(f"{path} はシンボリックリンクです。リンク先を書き換えないよう、何もしません。")
+    if not os.path.exists(path):
+        return None
+    with open(path, "rb") as file:
+        old = file.read()
+    try:
+        current = plistlib.loads(old).get("Label")
+    except Exception:
+        current = None
+    if current != label:
+        raise common.DiscordError(f"{path} は、ほかのジョブの plist か、読めない plist です。何もしません。")
+    return old
+
+
+def write_file(path, data):
+    """一時ファイルに書いてから置き換える。途中で失敗しても、元のファイルは残る。"""
+    temporary = f"{path}.new"
+    try:
+        with open(temporary, "wb") as file:
+            file.write(data)
+        os.replace(temporary, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(temporary)
+        raise
+
+
+def bootout(label):
+    """登録を外す。登録が無ければ何もしない。外せなかったら、エラーにする。"""
+    if not loaded(label):
+        return False
+    result = launchctl("bootout", f"{domain()}/{label}")
+    if result.returncode != 0 and loaded(label):
+        raise common.DiscordError(
+            f"launchctl bootout が終了コード {result.returncode} で失敗しました: {result.stderr.strip()[:200]}"
+        )
+    return True
+
+
 def load(label, text):
+    """plist を置いて読み込む。失敗したら、前の plist と登録に戻す。"""
     os.makedirs(PLIST_DIR, exist_ok=True)
     os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
     path = plist_path(label)
-    launchctl("bootout", f"{domain()}/{label}")  # 読み込まれていなければ失敗するが、それでよい
-    with open(path, "w", encoding="utf-8") as file:
-        file.write(text)
+    old = check_existing(label, path)
+    data = text.encode("utf-8")
+    # 先に書けることを確かめる（前の登録はまだ外さない）。
+    staged = f"{path}.new"
+    try:
+        with open(staged, "wb") as file:
+            file.write(data)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.remove(staged)
+        raise common.DiscordError(f"plist を書けません（{error.strerror}）。前の登録はそのままです。") from None
+    was_loaded = bootout(label)
+    try:
+        os.replace(staged, path)
+    except OSError as error:
+        with contextlib.suppress(OSError):
+            os.remove(staged)
+        if was_loaded:
+            launchctl("bootstrap", domain(), path)
+        raise common.DiscordError(f"plist を置き換えられません（{error.strerror}）。前の登録に戻しました。") from None
     result = launchctl("bootstrap", domain(), path)
-    if result.returncode != 0:
-        raise common.DiscordError(
-            f"launchctl bootstrap が終了コード {result.returncode} で失敗しました: {result.stderr.strip()[:200]}"
-        )
-    return path
+    if result.returncode == 0:
+        return path
+    restored = "前の plist は無かったので、置いた plist を消しました。"
+    try:
+        if old is None:
+            os.remove(path)
+        else:
+            write_file(path, old)
+            if was_loaded and launchctl("bootstrap", domain(), path).returncode != 0:
+                raise OSError("bootstrap")
+            restored = "前の plist と登録に元に戻しました。"
+    except OSError:
+        restored = "元に戻せませんでした。discord/service status で確かめてください。"
+    raise common.DiscordError(
+        f"launchctl bootstrap が終了コード {result.returncode} で失敗しました: "
+        f"{result.stderr.strip()[:200]}。{restored}"
+    )
 
 
 def unload(label):
-    result = launchctl("bootout", f"{domain()}/{label}")
+    """登録を外してから plist を消す。外せなかったら、plist を残してエラーにする。"""
+    if os.path.islink(plist_path(label)):
+        raise common.DiscordError(f"{plist_path(label)} はシンボリックリンクです。何もしません。")
+    unloaded = bootout(label)
     path = plist_path(label)
     removed = False
     if os.path.exists(path):
         os.remove(path)
         removed = True
-    return result.returncode == 0, removed
+    return unloaded, removed
 
 
 def install(args):
@@ -268,14 +364,23 @@ def stamp(seconds):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seconds))
 
 
+def valid_time(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0)
+
+
 def load_state():
+    """失敗の記録を読む。形が違うもの、有限でない時刻、負の時刻は捨てる。"""
     try:
         state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
-        failures = [t for t in state.get("failures", []) if isinstance(t, (int, float))]
-        last = state.get("last_notice")
-        return {"failures": failures, "last_notice": last if isinstance(last, (int, float)) else None}
-    except (OSError, ValueError, AttributeError):
-        return {"failures": [], "last_notice": None}
+    except (OSError, ValueError):
+        state = None
+    if not isinstance(state, dict):
+        state = {}
+    failures = state.get("failures")
+    failures = [t for t in failures if valid_time(t)] if isinstance(failures, list) else []
+    last = state.get("last_notice")
+    return {"failures": failures, "last_notice": last if valid_time(last) else None}
 
 
 def save_state(state):
@@ -285,33 +390,85 @@ def save_state(state):
     os.replace(temporary, STATE_PATH)
 
 
+def lock_path():
+    return STATE_PATH.with_suffix(".lock")
+
+
+@contextlib.contextmanager
+def state_lock():
+    """失敗の記録の読み書きを、wrapper どうしで 1 つずつにする。"""
+    STATE_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor = os.open(lock_path(), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
 def record_failure(state, at):
-    """止まった時刻を足し、起こすべきかを返す。古い記録は捨てる。"""
-    state["failures"] = [t for t in state["failures"] if at - t < FAILURE_WINDOW_SECONDS] + [at]
+    """止まった時刻を足し、起こすべきかを返す。古い記録は捨てる。
+
+    いまより後の記録は、時計が戻ったものとして捨てる（残すと、窓や 1 時間の抑えが長く続く）。
+    """
+    state["failures"] = [t for t in state["failures"] if 0 <= at - t < FAILURE_WINDOW_SECONDS] + [at]
+    last = state["last_notice"]
+    if last is not None and last > at:
+        state["last_notice"] = last = None
     if len(state["failures"]) < FAILURE_THRESHOLD:
         return False
-    last = state["last_notice"]
     if last is not None and at - last < NOTICE_INTERVAL_SECONDS:
         return False
     state["last_notice"] = at
     return True
 
 
-def safe_tail(path, count=TAIL_LINES):
-    """ログの末尾。「」の中（外部の入力）と、トークンらしい文字列を伏せる。"""
-    lines = []
-    for candidate in (f"{path}.1", path):
+def update_failures(at):
+    """ロックの中で、失敗を記録して保存する。起こすべきかと、窓の中の回数を返す。
+
+    保存できなかったときは起こさない。抑えの記録が残らないまま送ると、起動し直すたびに送ってしまう。
+    """
+    with state_lock():
+        state = load_state()
+        should = record_failure(state, at)
         try:
-            with open(candidate, encoding="utf-8", errors="replace") as file:
-                lines.extend(file.read().splitlines())
-        except OSError:
-            pass
-    result = []
-    for line in lines[-count:]:
-        line = QUOTED.sub("「…」", line)
-        line = TOKENISH.sub("（伏せ字）", line)
-        result.append(common.visible(line)[:200])
-    return result
+            save_state(state)
+        except OSError as error:
+            log(f"失敗の記録を保存できないので、一次請けは起こしません（{type(error).__name__}）。")
+            should = False
+    return should, len(state["failures"])
+
+
+def read_tail(path, size=TAIL_BYTES):
+    """ファイルの末尾 size バイトだけを読む。"""
+    try:
+        with open(path, "rb") as file:
+            file.seek(0, os.SEEK_END)
+            file.seek(max(0, file.tell() - size))
+            return file.read(size).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def classify(line):
+    for marker, name in DIAGNOSES:
+        if marker in line:
+            return name
+    return "そのほか"
+
+
+def diagnose(path, count=TAIL_LINES):
+    """エラーのログの末尾を、決まった種類と数にまとめる。ログの文字は写さない。"""
+    text = read_tail(f"{path}.1") + read_tail(path)
+    lines = [line for line in text.splitlines() if line.strip()][-count:]
+    if not lines:
+        return ["（エラーのログがありません）"]
+    counts = {}
+    for line in lines:
+        name = classify(line)
+        counts[name] = counts.get(name, 0) + 1
+    return [f"最後の行: {classify(lines[-1])}", f"末尾 {len(lines)} 行の内訳:",
+            *(f"- {name}: {number} 行" for name, number in counts.items())]
 
 
 def notify(label, code, failures):
@@ -325,17 +482,17 @@ def notify(label, code, failures):
     if not isinstance(bot, str) or not bot:
         log("設定ファイルに service.notify_bot が無いので、一次請けを起こしません。")
         return
-    tail = safe_tail(os.path.join(LOG_DIR, ERR_LOG))
+    diagnosis = diagnose(os.path.join(LOG_DIR, ERR_LOG))
     body = "\n".join([
         f"受信係（launchd のジョブ {label}）が、直近 {FAILURE_WINDOW_SECONDS // 60} 分に {failures} 回止まりました。"
         "launchd が起動し直していますが、続けて失敗しています。",
         f"最後の終了コード: {code}",
         "状態を見る: discord/service status",
-        f"ログ: {LOG_DIR}/{ERR_LOG}",
+        f"ログ: ~/Library/Logs/mujin-geinou/{ERR_LOG}",
         f"この知らせは {NOTICE_INTERVAL_SECONDS // 60} 分に 1 回までです。",
         "",
-        "ログ（エラーの出力）の末尾。「」の中とトークンらしい文字列は伏せています:",
-        *(tail or ["（ログがありません）"]),
+        "エラーのログの末尾の診断（ログの文字は写していません。中身はログで見てください）:",
+        *diagnosis,
     ])
     command = [orca_cli(), "orchestration", "send", "--from", SENDER, "--to", f"bot:{bot}"]
     chat = settings.get("notify_chat")
@@ -362,32 +519,49 @@ def log(message):
 
 
 class RotatingLog:
-    """大きくなったら .1 に移して、新しく書き始めるログ。"""
+    """大きくなったら .1 に移して、新しく書き始めるログ。1 つのファイルは limit を超えない。"""
 
-    def __init__(self, path, limit=LOG_MAX_BYTES):
+    def __init__(self, path, limit=None):
         self.path = path
-        self.limit = limit
+        self.limit = limit or LOG_MAX_BYTES
         self.file = open(path, "ab")
 
     def write(self, data):
-        if self.file.tell() + len(data) > self.limit:
-            self.file.close()
-            os.replace(self.path, f"{self.path}.1")
-            self.file = open(self.path, "ab")
-        self.file.write(data)
+        while data:
+            room = self.limit - self.file.tell()
+            if room <= 0:
+                self.file.close()
+                os.replace(self.path, f"{self.path}.1")
+                self.file = open(self.path, "ab")
+                continue
+            self.file.write(data[:room])
+            data = data[room:]
         self.file.flush()
 
     def close(self):
         self.file.close()
 
 
-def copy(stream, path):
-    target = RotatingLog(path)
+def copy(stream, path, errors=None):
+    """子の出力を、決まった大きさの塊でログに写す。失敗は errors に入れて、親に伝える。"""
+    target = None
     try:
-        for line in iter(stream.readline, b""):
-            target.write(line)
+        target = RotatingLog(path)
+        while True:
+            data = os.read(stream.fileno(), CHUNK_BYTES)
+            if not data:
+                break
+            target.write(data)
+    except Exception as error:
+        if errors is not None:
+            errors.append(type(error).__name__)
+        # 子が書けずに止まらないよう、残りは読み捨てる。
+        with contextlib.suppress(OSError):
+            while os.read(stream.fileno(), CHUNK_BYTES):
+                pass
     finally:
-        target.close()
+        if target is not None:
+            target.close()
         stream.close()
 
 
@@ -406,6 +580,7 @@ def run_listen(_args):
     trim(os.path.join(LOG_DIR, SERVICE_LOG))
     stopping = threading.Event()
     child = None
+    copy_errors = []
 
     def on_signal(number, _frame):
         stopping.set()
@@ -422,14 +597,17 @@ def run_listen(_args):
         code = 127
     else:
         threads = [
-            threading.Thread(target=copy, args=(child.stdout, os.path.join(LOG_DIR, OUT_LOG))),
-            threading.Thread(target=copy, args=(child.stderr, os.path.join(LOG_DIR, ERR_LOG))),
+            threading.Thread(target=copy, args=(child.stdout, os.path.join(LOG_DIR, OUT_LOG), copy_errors)),
+            threading.Thread(target=copy, args=(child.stderr, os.path.join(LOG_DIR, ERR_LOG), copy_errors)),
         ]
         for thread in threads:
             thread.start()
         code = child.wait()
         for thread in threads:
             thread.join()
+        if copy_errors:
+            log(f"受信係のログを書けませんでした（{'、'.join(copy_errors)}）。")
+            code = code or 1
     if stopping.is_set():
         log("止めるよう言われたので、受信係を止めました。")
         return 0
@@ -437,15 +615,8 @@ def run_listen(_args):
         log("受信係が終わりました。launchd が起動し直します。")
         return 0
     log(f"受信係が終了コード {code} で止まりました。launchd が起動し直します。")
-    state = load_state()
-    at = now()
-    should = record_failure(state, at)
-    try:
-        save_state(state)
-    except OSError as error:
-        log(f"失敗の記録を保存できません（{type(error).__name__}）。")
+    should, recent = update_failures(now())
     if should:
-        recent = len(state["failures"])
         notify(label, code, recent)
     return 1
 
@@ -470,6 +641,11 @@ def main(argv=None):
         if name == "try":
             sub.add_argument("--timeout", type=int, default=120, help="終わるのを待つ秒数")
     args = parser.parse_args(argv)
+    if os.geteuid() == 0 or os.geteuid() != os.getuid():
+        # root の LaunchDaemon にはしない。ログインのセッションでキーチェーンを読む前提のため。
+        print("エラー: root や、ほかのユーザーの権限では動かしません（sudo を付けずに実行してください）。",
+              file=sys.stderr)
+        return 1
     if args.function is run_listen:
         return run_listen(args)
     return common.run_cli(args.function, args)

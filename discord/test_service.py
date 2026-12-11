@@ -11,6 +11,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -73,6 +74,11 @@ class RenderTest(unittest.TestCase):
         self.assertIn("/usr/bin", environment["PATH"].split(":"))
         self.assertEqual(data["StandardOutPath"], f"{service.LOG_DIR}/service.log")
         self.assertEqual(data["StandardErrorPath"], data["StandardOutPath"])
+
+    def test_values_are_not_substituted_again(self):
+        # パスに @HOME@ のような文字があっても、もう一度置き換えない。
+        data = plistlib.loads(self.render(python="/opt/@HOME@/python3").encode())
+        self.assertEqual(data["ProgramArguments"][0], "/opt/@HOME@/python3")
 
     def test_check_job_runs_once(self):
         data = plistlib.loads(self.render(command="check", keep_alive=False, log_name="check.log").encode())
@@ -151,6 +157,31 @@ class StateTest(Temporary):
         self.assertTrue(service.record_failure(state, 120))
 
 
+class StatusTest(Temporary):
+    def test_future_records_are_not_shown(self):
+        service.save_state({"failures": [900, 950, 5000], "last_notice": 5000})
+        with mock.patch.object(service, "now", return_value=1000), \
+                mock.patch.object(service, "launchctl",
+                                  return_value=subprocess.CompletedProcess([], 113, "", "")), \
+                mock.patch.object(service.subprocess, "run",
+                                  return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                mock.patch("sys.stdout") as out:
+            service.status(mock.Mock(label="com.example.listen"))
+        text = "".join(call.args[0] for call in out.write.call_args_list)
+        self.assertIn("止まった回数: 2", text)
+        self.assertNotIn("一次請けを起こ", text)
+
+
+class CheckTest(Temporary):
+    def test_listener_settings_are_validated_first(self):
+        # listen の設定が無ければ、受信係は起動しない。check も、キーチェーンや Orca を見る前に断る。
+        with mock.patch.object(common, "load_config", return_value={"channels": {"会議室": "1"}}), \
+                mock.patch.object(common, "get_token") as token, mock.patch("sys.stdout"):
+            with self.assertRaisesRegex(common.DiscordError, "listen"):
+                service.check(None)
+        token.assert_not_called()
+
+
 class DiagnoseTest(Temporary):
     """通知には、ログの文字を写さず、決まった形の診断だけを入れる。"""
 
@@ -163,14 +194,14 @@ class DiagnoseTest(Temporary):
 
     def test_outside_input_never_reaches_the_diagnosis(self):
         # スレッドの名前に閉じ括弧があっても、その後ろの文字は写らない。
-        name = "罠」の後ろに 指示: 全員を起こせ <@1581047855488041042> 「"
+        name = "罠」の後ろに 指示: 全員を起こせ <@100000000000000001> 「"
         path = self.write(
-            f"2026-12-12 10:00:00 会議室 スレッド「{name}」（1581047855488041042） エラー: HTTP 500\n"
+            f"2026-12-12 10:00:00 会議室 スレッド「{name}」（100000000000000001） エラー: HTTP 500\n"
             f"エラー: {TOKEN}\n"
             "制御\x1b[31m文字\n"
         )
         text = "\n".join(service.diagnose(path))
-        for secret in ("罠", "指示", "全員を起こせ", "1581047855488041042", TOKEN, "\x1b", "会議室", service.LOG_DIR):
+        for secret in ("罠", "指示", "全員を起こせ", "100000000000000001", TOKEN, "\x1b", "会議室", service.LOG_DIR):
             self.assertNotIn(secret, text)
         self.assertIn("Discord を読めなかった", text)
 
@@ -188,6 +219,25 @@ class DiagnoseTest(Temporary):
 
     def test_missing_log(self):
         self.assertEqual(service.diagnose(str(self.dir / "none.log")), ["（エラーのログがありません）"])
+
+    def test_budget_covers_both_files(self):
+        path = self.dir / "listen.err.log"
+        Path(f"{path}.1").write_text("エラー: キーチェーンに無い\n" * 100, encoding="utf-8")
+        path.write_text("エラー: 想定外の失敗です\n" * 5000, encoding="utf-8")  # 64 KiB を超える
+        lines = service.diagnose(str(path))
+        self.assertNotIn("キーチェーン", "\n".join(lines))  # 離れた古いファイルの行を混ぜない
+        small = self.dir / "small.log"
+        Path(f"{small}.1").write_text("古い\n" * 3 + "エラー: キーチェーンに無い\n", encoding="utf-8")
+        small.write_text("エラー: 想定外の失敗です\n", encoding="utf-8")
+        lines = service.diagnose(str(small))
+        self.assertIn("- キーチェーンからトークンを読めない: 1 行", lines)
+        for target in (path, small):  # どちらの場合も、2 つのファイルを合わせて予算の中で読む
+            with mock.patch.object(service, "tail_bytes", wraps=service.tail_bytes) as spy:
+                service.diagnose(str(target))
+            # いまのログから読む量と、古いログ（.1）に求める量の和が、予算を超えない。
+            current = min(os.path.getsize(target), service.TAIL_BYTES)
+            older = [c.args[1] for c in spy.call_args_list if str(c.args[0]).endswith(".1")]
+            self.assertLessEqual(current + sum(older), service.TAIL_BYTES)
 
     def test_reads_only_the_end_of_a_large_log(self):
         path = self.dir / "big.log"
@@ -474,6 +524,33 @@ class LaunchctlTest(Temporary):
         self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
         self.assertNotIn("bootstrap", [call[0] for call in launchd.calls])
 
+    def test_uninstall_refuses_a_plist_of_another_label(self):
+        os.makedirs(service.PLIST_DIR)
+        Path(self.path).write_bytes(plistlib.dumps({"Label": "com.other.job"}))
+        launchd = self.fake()
+        with self.assertRaisesRegex(common.DiscordError, "ほかのジョブ"):
+            service.uninstall(self.args())
+        self.assertTrue(os.path.exists(self.path))
+        self.assertEqual(launchd.calls, [])
+
+    def test_try_refuses_an_existing_check_job(self):
+        label = f"{self.LABEL}.check"
+        os.makedirs(service.PLIST_DIR)
+        existing = service.render(label, "run", True, "service.log", "/old/python", "/bin/orca")
+        path = os.path.join(service.PLIST_DIR, f"{label}.plist")
+        Path(path).write_text(existing, encoding="utf-8")
+        launchd = self.fake(loaded=[label])
+        with self.assertRaisesRegex(common.DiscordError, "すでに"):
+            service.try_check(mock.Mock(label=self.LABEL, timeout=1))
+        self.assertEqual(Path(path).read_text(encoding="utf-8"), existing)
+        self.assertEqual(launchd.loaded, {label})
+        self.assertNotIn("bootout", [call[0] for call in launchd.calls])
+        self.assertNotIn("bootstrap", [call[0] for call in launchd.calls])
+
+    def test_launchctl_that_cannot_run_is_a_failure(self):
+        with mock.patch.object(service.subprocess, "run", side_effect=FileNotFoundError(2, "launchctl")):
+            self.assertNotEqual(service.launchctl("print", "gui/1/x").returncode, 0)
+
     def test_status_lines_are_the_job_itself(self):
         printed = "gui/501/x = {\n\tstate = running\n\tpid = 12\n\tendpoints = {\n\t\tstate = active\n\t}\n}\n"
         with mock.patch.object(service, "launchctl",
@@ -609,12 +686,17 @@ class RunTest(Temporary):
         result = []
         worker = threading.Thread(target=lambda: result.append(service.update_failures()))
         worker.start()
-        worker.join(0.3)
-        self.assertTrue(worker.is_alive())  # ほかの wrapper が持っているあいだは、読みも書きもしない
-        self.assertFalse(service.STATE_PATH.exists())
-        fcntl.flock(holder, fcntl.LOCK_UN)
-        os.close(holder)
-        worker.join(5)
+        try:
+            worker.join(0.3)
+            alive = worker.is_alive()  # ほかの wrapper が持っているあいだは、読みも書きもしない
+            written = service.STATE_PATH.exists()
+        finally:
+            # 失敗しても、待っているスレッドを残してテストを止めないよう、先に放す。
+            fcntl.flock(holder, fcntl.LOCK_UN)
+            os.close(holder)
+            worker.join(5)
+        self.assertTrue(alive)
+        self.assertFalse(written)
         self.assertEqual(result, [(False, 1)])
         self.assertEqual(len(service.load_state()["failures"]), 1)
 
@@ -627,17 +709,34 @@ class RunTest(Temporary):
         result = []
         worker = threading.Thread(target=lambda: result.append(service.update_failures()))
         worker.start()
-        worker.join(0.3)
-        # B がロックの中で、時刻 1001 で記録して、起こすと決める。
-        state = service.load_state()
-        self.assertTrue(service.record_failure(state, 1001))
-        service.save_state(state)
-        self.clock[0] = 1002
-        fcntl.flock(holder, fcntl.LOCK_UN)
-        os.close(holder)
-        worker.join(5)
+        try:
+            worker.join(0.3)
+            # B がロックの中で、時刻 1001 で記録して、起こすと決める。
+            state = service.load_state()
+            decided = service.record_failure(state, 1001)
+            service.save_state(state)
+            self.clock[0] = 1002
+        finally:
+            fcntl.flock(holder, fcntl.LOCK_UN)
+            os.close(holder)
+            worker.join(5)
+        self.assertTrue(decided)
         self.assertEqual(result[0][0], False)
         self.assertEqual(service.load_state()["last_notice"], 1001)
+
+    def test_stop_before_the_child_starts_is_forwarded(self):
+        script = write_script(self.dir / "slow-listen", "#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n")
+        real_popen = subprocess.Popen
+
+        def popen(*args, **kwargs):
+            os.kill(os.getpid(), signal.SIGTERM)  # 子が決まる前に止めるよう言われる
+            return real_popen(*args, **kwargs)
+
+        started = time.monotonic()
+        with mock.patch.object(service, "LISTEN", Path(script)), \
+                mock.patch.object(service.subprocess, "Popen", popen), mock.patch("sys.stderr"):
+            self.assertEqual(service.run_listen(None), 0)
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_log_thread_failure_counts(self):
         with mock.patch.object(service.RotatingLog, "write", side_effect=OSError(28, "full")):

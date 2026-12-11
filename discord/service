@@ -12,6 +12,8 @@
 import argparse
 import contextlib
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import math
 import os
@@ -80,7 +82,11 @@ def now():
 
 def launchctl(*args):
     """launchctl を呼ぶ。テストではこの関数を差し替える。"""
-    return subprocess.run(["launchctl", *args], capture_output=True, text=True, check=False)
+    try:
+        return subprocess.run(["launchctl", *args], capture_output=True, text=True, check=False)
+    except OSError as error:
+        # 実行できなかったことも、失敗の終了コードとして扱う（どの呼び出し元も、戻すか止める道を通る）。
+        return subprocess.CompletedProcess(["launchctl", *args], 127, "", type(error).__name__)
 
 
 def domain():
@@ -127,12 +133,12 @@ def render(label, command, keep_alive, log_name, python, orca):
         "LOG_DIR": LOG_DIR,
         "LOG_NAME": log_name,
     }
-    text = TEMPLATE.read_text(encoding="utf-8")
-    for key, value in values.items():
-        text = text.replace(f"@{key}@", escape(value))
-    left = re.findall(r"@[A-Z_]+@", text)
-    if left:
-        raise common.DiscordError(f"ひな形に埋められない名前があります: {', '.join(sorted(set(left)))}")
+    template = TEMPLATE.read_text(encoding="utf-8")
+    unknown = sorted(set(re.findall(r"@([A-Z_]+)@", template)) - set(values))
+    if unknown:
+        raise common.DiscordError(f"ひな形に埋められない名前があります: {', '.join(unknown)}")
+    # 1 回だけ置き換える。埋めた値（パス）に @HOME@ のような文字があっても、置き換え直さない。
+    text = re.sub(r"@([A-Z_]+)@", lambda match: escape(values[match.group(1)]), template)
     plistlib.loads(text.encode("utf-8"))  # 壊れた plist を置かない
     return text
 
@@ -259,8 +265,7 @@ def load(label, text):
 
 def unload(label):
     """登録を外してから plist を消す。外せなかったら、plist を残してエラーにする。"""
-    if os.path.islink(plist_path(label)):
-        raise common.DiscordError(f"{plist_path(label)} はシンボリックリンクです。何もしません。")
+    check_existing(label, plist_path(label))  # リンクと、ほかのジョブの plist は触らない
     unloaded = bootout(label)
     path = plist_path(label)
     removed = False
@@ -310,10 +315,13 @@ def status(args):
     pids = found.stdout.split()
     print(f"受信係のプロセス: {', '.join(pids) if pids else 'ありません'}")
     state = load_state()
-    recent = [t for t in state["failures"] if now() - t < FAILURE_WINDOW_SECONDS]
+    at = now()
+    # 失敗の記録と同じ窓で数える。いまより後の記録（時計が戻った）は、次の記録で捨てられるので数えない。
+    recent = [t for t in state["failures"] if 0 <= at - t < FAILURE_WINDOW_SECONDS]
     print(f"直近 {FAILURE_WINDOW_SECONDS // 60} 分に止まった回数: {len(recent)}")
-    if state["last_notice"]:
-        print(f"最後に一次請けを起こした時刻: {stamp(state['last_notice'])}")
+    if state["last_notice"] is not None and state["last_notice"] <= at:
+        # 送れたかどうかは記録していない（送ろうとした時刻で、1 時間に 1 回を数える）。
+        print(f"最後に一次請けを起こそうとした時刻: {stamp(state['last_notice'])}")
     print(f"ログ: {LOG_DIR}/（{SERVICE_LOG}、{OUT_LOG}、{ERR_LOG}）")
 
 
@@ -324,6 +332,9 @@ def try_check(args):
     log = os.path.join(LOG_DIR, CHECK_LOG)
     text = render(label, "check", False, CHECK_LOG, sys.executable, orca_cli())
     os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    if os.path.lexists(plist_path(label)) or loaded(label):
+        # 確かめのためのジョブは、この実行だけのもの。同じ名前のジョブがあれば、置き換えずに断る。
+        raise common.DiscordError(f"ラベル {label} のジョブか plist がすでにあります。何も変えていません。")
     if os.path.exists(log):
         os.remove(log)
     load(label, text)
@@ -349,15 +360,26 @@ def try_check(args):
     print("launchd の下での確かめが通りました。")
 
 
+def listen_module():
+    """受信係（discord/listen）を、設定の確かめに使うため読み込む。拡張子が無いので、ローダーを指定する。"""
+    path = str(common.DISCORD_DIR / "listen")
+    loader = importlib.machinery.SourceFileLoader("discord_listen", path)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
 def check(_args):
     """launchd の下で、受信係が使うものを使えるかを確かめる。トークンは表示しない。"""
     failed = []
     print(f"python: {sys.executable}（{sys.version.split()[0]}）")
     print(f"送り主（ORCA_TERMINAL_HANDLE）: {os.environ.get('ORCA_TERMINAL_HANDLE', '（なし）')}")
     config = common.load_config()
-    section = config.get("listen") or {}
-    bots = section.get("orca_bots") or {}
-    members = sorted({section.get("watcher", "president"), *bots})
+    # 受信係と同じ確かめ方で、設定を先に確かめる。通らなければ、キーチェーンも Orca も見ない。
+    settings = listen_module().load_settings(config)
+    bots = settings["bots"]
+    members = sorted({settings["watcher"], *bots})
     print(f"設定ファイル: 読めました（チャンネル {len(config['channels'])} 個、メンバー {len(members)} 人）")
     for member in members:
         try:
@@ -477,15 +499,23 @@ def update_failures():
     return should, len(state["failures"])
 
 
-def read_tail(path, size=TAIL_BYTES):
-    """ファイルの末尾 size バイトだけを読む。"""
+def tail_bytes(path, size):
+    """ファイルの末尾 size バイトと、ファイル全体を読み切ったかを返す。"""
+    if size <= 0:
+        return b"", False
     try:
         with open(path, "rb") as file:
             file.seek(0, os.SEEK_END)
-            file.seek(max(0, file.tell() - size))
-            return file.read(size).decode("utf-8", errors="replace")
+            start = max(0, file.tell() - size)
+            file.seek(start)
+            return file.read(size), start == 0
     except OSError:
-        return ""
+        return b"", True
+
+
+def read_tail(path, size=TAIL_BYTES):
+    """ファイルの末尾 size バイトだけを読む。"""
+    return tail_bytes(path, size)[0].decode("utf-8", errors="replace")
 
 
 def classify(line):
@@ -497,7 +527,11 @@ def classify(line):
 
 def diagnose(path, count=TAIL_LINES):
     """エラーのログの末尾を、決まった種類と数にまとめる。ログの文字は写さない。"""
-    text = read_tail(f"{path}.1") + read_tail(path)
+    # いまのログの末尾から読み、残りの予算があるときだけ、続いている古いログ（.1）の末尾で埋める。
+    data, whole = tail_bytes(path, TAIL_BYTES)
+    if whole:
+        data = tail_bytes(f"{path}.1", TAIL_BYTES - len(data))[0] + data
+    text = data.decode("utf-8", errors="replace")
     lines = [line for line in text.splitlines() if line.strip()][-count:]
     if not lines:
         return ["（エラーのログがありません）"]
@@ -630,6 +664,9 @@ def run_listen(_args):
     try:
         child = subprocess.Popen([sys.executable, str(LISTEN)], cwd=str(common.DISCORD_DIR.parent),
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if stopping.is_set():
+            # 子が決まる前に止めるよう言われていたら、ここで子に伝える。
+            child.send_signal(signal.SIGTERM)
     except OSError as error:
         log(f"受信係を起動できません（{type(error).__name__}）。")
         code = 127

@@ -332,6 +332,15 @@ discord/service status     # 状態を見る
 discord/service uninstall  # 外す
 ```
 
+Orca のターミナルなどで手で動かしている受信係から切り替えるときは、次の順にする。受信係は同時に 1 つしか動けないので、手で動かしているものが残っていると、launchd の下の受信係は「すでに動いています」で止まり続ける（`install` 自体は成功と表示する）。
+
+1. `discord/service try` が通ることを確かめる。
+2. 手で動かしている受信係を Ctrl-C で止め、`pgrep -f 'discord/[l]isten'` が何も出さなくなるまで待つ。
+3. `discord/service install` で入れる。
+4. `discord/service status` で、`state = running` と、受信係のプロセスが 1 つだけあることを確かめる。
+
+ボットのトークンを入れ替えたとき（[`keychain/`](../keychain/) の手順）は、受信係を起動し直す。受信係は、トークンを起動したときにだけ読むため。`launchctl kickstart -k gui/$(id -u)/com.mujin-geinou.discord-listen` で起動し直し、`discord/service status` で、`runs` が増えて `state = running` になったことを確かめる。
+
 - ラベルは `com.mujin-geinou.discord-listen`（`--label` で変えられる）。plist は `~/Library/LaunchAgents/<ラベル>.plist` に置く。
 - `install` は、入れ直しにも使う。新しい plist を一時ファイルに書けたことを確かめてから、前の登録を外して置き換える。読み込み（`launchctl bootstrap`）に失敗したら、前の plist と登録に戻して、エラーにする。前の版が無ければ、置いた plist を消す。
 - そのラベルの plist がシンボリックリンクのとき、ほかのジョブの plist（`Label` が違う）か読めない plist のときは、何もせずに断る。
@@ -340,7 +349,8 @@ discord/service uninstall  # 外す
 - plist は、ひな形 `launchd.plist.template` を、`install` を実行した Mac の値（python と Orca の CLI のパス、リポジトリの場所、ホーム）で埋めて作る。この Mac 固有のパスは、リポジトリには入らない。
 - 受信係を動かすのは、`install` を実行したチェックアウト（そのチェックアウトの `discord/listen` と `discord/config.local.json`）。チェックアウトを動かしたり消したりしたら、残るチェックアウトで `install` し直す。
 - python は、`install` を実行したときの python（`discord/service` を動かした python）を使う。python を入れ替えたら、`install` し直す。
-- `try` は、python、設定ファイル、キーチェーン（`listen` と同じ読み方）、Discord（`GET /users/@me` だけ。書き込まない）、Orca の CLI（`orca bot list` で、設定のボットがあるか）を、launchd の下で確かめる。トークンは表示しない。本番の受信係には触らない。
+- `try` は、確かめのためだけのラベル（`<ラベル>.check`）を使う。そのラベルのジョブか plist がすでにあれば、置き換えずに断る。
+- `try` は、python、設定ファイル（受信係と同じ確かめ方で `listen` の設定を確かめ、通らなければ、ほかは見ない）、キーチェーン（`listen` と同じ読み方）、Discord（`GET /users/@me` だけ。書き込まない）、Orca の CLI（`orca bot list` で、設定のボットがあるか）を、launchd の下で確かめる。トークンは表示しない。本番の受信係には触らない。
 
 ### launchd の下での環境
 
@@ -372,7 +382,7 @@ Orca の CLI は、送り主の手がかり（`ORCA_AGENT_SESSION_ID`、`ORCA_TE
 
 - 受信係が止まると、launchd が起動し直す（KeepAlive）。すぐ落ちるのを繰り返すときは、30 秒あける（ThrottleInterval）。
 - 0 以外の終了コードで止まったとき（起動できなかったときを含む）だけ、失敗として数える。`launchctl` で止めたとき、SIGTERM で止めたときは数えない。数えた時刻は `~/Library/Caches/ai-talent-agency-discord/service-state.json` に持つ。読み書きは、同じ場所の `service-state.lock` のロックの中で 1 つずつ行う。時刻もロックを取ってから読む。
-- 10 分のあいだに 3 回失敗したら、設定ファイルの `service.notify_bot` のボット（一次請け）を、`orca orchestration send --type handoff` で起こす。`service.notify_chat` があれば、そのチャットに送る。起こすのは 1 時間に 1 回まで。`service.notify_bot` が無ければ、起こさずに `service.log` に書くだけ。
+- 10 分のあいだに 3 回失敗したら、設定ファイルの `service.notify_bot` のボット（一次請け）を、`orca orchestration send --type handoff` で起こす。`service.notify_chat` があれば、そのチャットに送る。起こすのは 1 時間に 1 回まで。この 1 回は、起こそうとした回として数える（Orca に断られても、同じ 1 時間のうちは送り直さない）。`service.notify_bot` が無ければ、起こさずに `service.log` に書くだけ。設定ファイルの見本（`config.example.json`）の `service` は空にしてあり、起こさない。起こすときは、次のように書く。
 - 起こした時刻を保存できなかったときは、起こさない（保存できないまま送ると、起動し直すたびに送ってしまう）。
 - 記録の形が違うとき（配列でない、数でない、有限でない、負の時刻、西暦 5000 年ごろより後の時刻）は、その値を捨てる。いまより後の時刻の記録は、時計が戻ったものとして捨てる。1 時間の抑えが長く続かないようにするため。
 - 起こす文面には、ログの文字を写さない。`listen.err.log` の末尾（64 KiB まで、50 行まで）の行を、決まった種類（「キーチェーンからトークンを読めない」「Discord を読めなかった」など）に分けて、最後の行の種類と、種類ごとの行数だけを書く。ログには、スレッドの名前など Discord から来る外部の入力（閉じ括弧を含むものもありうる）、ID、この Mac のパスが混ざるため。中身はログで見る。

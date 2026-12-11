@@ -20,8 +20,5 @@
     "wake_limit": 10,
     "wake_window_minutes": 30
   },
-  "service": {
-    "notify_bot": "<一次請けの Orca のボット名>",
-    "notify_chat": "<Orca のチャットの ID>"
-  }
+  "service": {}
 }

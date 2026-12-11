@@ -113,6 +113,7 @@ keychain/sync --check
 3. `keychain/sync` で写す。
 4. `keychain/sync --check` で、全項目が一致することを確かめる。
 5. `discord/read` などで、新しいトークンで動くことを確かめる。
+6. 受信係（`discord/listen`）は、トークンを起動したときにだけ読む。launchd で動かしているなら、[`discord/README.md`](../discord/README.md) の「launchd で動かす」の手順で起動し直す。
 
 サービスアカウントのトークンを入れ替える場合。
 

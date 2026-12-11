@@ -145,6 +145,16 @@ def render(label, command, keep_alive, log_name, python, orca):
 
 # launchctl print が「そのジョブは無い」ときに返す終了コード（この Mac の launchctl で確かめた）。
 NOT_FOUND = 113
+# bootout の直後は、launchd が前のジョブをまだ片付けていて、print が 0 を返し、
+# bootstrap が終了コード 5（Input/output error）になることがある。消えるまで上限つきで待ち、
+# 5 なら短い間隔でやり直す。
+BUSY = 5
+GONE_WAIT_SECONDS = 10
+BOOTSTRAP_ATTEMPTS = 5
+
+
+def pause(seconds):
+    time.sleep(seconds)
 
 
 def loaded(label):
@@ -211,7 +221,22 @@ def bootout(label):
         raise common.DiscordError(
             f"launchctl bootout が終了コード {result.returncode} で失敗しました: {result.stderr.strip()[:200]}"
         )
+    for _ in range(GONE_WAIT_SECONDS * 2):
+        if not loaded(label):
+            break
+        pause(0.5)
     return True
+
+
+def bootstrap(path):
+    """登録する。launchd が前のジョブを片付けている途中（終了コード 5）なら、数回やり直す。"""
+    for attempt in range(BOOTSTRAP_ATTEMPTS):
+        if attempt:
+            pause(1)
+        result = launchctl("bootstrap", domain(), path)
+        if result.returncode != BUSY:
+            break
+    return result
 
 
 def load(label, text):
@@ -238,12 +263,12 @@ def load(label, text):
             os.remove(staged)
         if not was_loaded:
             note = "前の plist はそのままです。"
-        elif launchctl("bootstrap", domain(), path).returncode == 0:
+        elif bootstrap(path).returncode == 0:
             note = "前の登録に戻しました。"
         else:
             note = "前の登録を戻せず、登録が外れたままです。discord/service status で確かめてください。"
         raise common.DiscordError(f"plist を置き換えられません（{error.strerror}）。{note}") from None
-    result = launchctl("bootstrap", domain(), path)
+    result = bootstrap(path)
     if result.returncode == 0:
         return path
     restored = "前の plist は無かったので、置いた plist を消しました。"
@@ -252,7 +277,7 @@ def load(label, text):
             os.remove(path)
         else:
             write_file(path, old)
-            if was_loaded and launchctl("bootstrap", domain(), path).returncode != 0:
+            if was_loaded and bootstrap(path).returncode != 0:
                 raise OSError("bootstrap")
             restored = "前の plist と登録に元に戻しました。"
     except OSError:

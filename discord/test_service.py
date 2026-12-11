@@ -133,7 +133,8 @@ class StateTest(Temporary):
         empty = {"failures": [], "last_notice": None}
         for data in ('{"failures": null}', '{"failures": 3}', '{"failures": "abc"}', "[]", "3",
                      '{"failures": [true, "1", -5, 1e999], "last_notice": true}',
-                     '{"failures": [], "last_notice": Infinity}', '{"failures": [], "last_notice": -1}'):
+                     '{"failures": [], "last_notice": Infinity}', '{"failures": [], "last_notice": -1}',
+                     '{"failures": [%s], "last_notice": %s}' % ("1" + "0" * 400, "1" + "0" * 400)):
             with self.subTest(data=data):
                 self.assertEqual(self.load(data), empty)
 
@@ -335,16 +336,25 @@ class LaunchctlTest(Temporary):
     def test_write_failure_keeps_the_old_one_running(self):
         old = self.old_install()
         launchd = self.fake(loaded=[self.LABEL])
-        real_open = open
+        real_fdopen = os.fdopen
 
-        def failing_open(path, *args, **kwargs):
-            if str(path).startswith(service.PLIST_DIR) and "w" in (args[0] if args else kwargs.get("mode", "r")):
+        class FullFile:
+            def __init__(self, descriptor):
+                self.file = real_fdopen(descriptor, "wb")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.file.close()
+
+            def write(self, data):
                 raise OSError(28, "No space left on device")
-            return real_open(path, *args, **kwargs)
 
-        with mock.patch("builtins.open", failing_open):
-            with self.assertRaises((common.DiscordError, OSError)):
+        with mock.patch.object(service.os, "fdopen", lambda descriptor, mode: FullFile(descriptor)):
+            with self.assertRaisesRegex(common.DiscordError, "前の登録はそのまま"):
                 service.install(self.args())
+        self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
         self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
         self.assertEqual(launchd.loaded, {self.LABEL})
         self.assertNotIn("bootout", [call[0] for call in launchd.calls])
@@ -355,7 +365,7 @@ class LaunchctlTest(Temporary):
         real_replace = os.replace
 
         def failing_replace(source, target):
-            if str(source).endswith(".plist.new"):
+            if str(target) == self.path:
                 raise OSError(13, "Permission denied")
             return real_replace(source, target)
 
@@ -365,6 +375,23 @@ class LaunchctlTest(Temporary):
         self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
         self.assertEqual(launchd.loaded, {self.LABEL})
         self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
+
+    def test_replace_failure_with_failed_reload_says_so(self):
+        self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], fail={"bootstrap": [5]})
+        real_replace = os.replace
+
+        def failing_replace(source, target):
+            if str(target) == self.path:
+                raise OSError(13, "Permission denied")
+            return real_replace(source, target)
+
+        with mock.patch.object(service.os, "replace", failing_replace):
+            with self.assertRaises(common.DiscordError) as caught:
+                service.install(self.args())
+        self.assertNotIn("戻しました", str(caught.exception))
+        self.assertIn("登録が外れたまま", str(caught.exception))
+        self.assertEqual(launchd.loaded, set())
 
     def test_refuses_a_symlinked_plist(self):
         os.makedirs(service.PLIST_DIR)
@@ -376,6 +403,31 @@ class LaunchctlTest(Temporary):
             service.install(self.args())
         self.assertEqual(target.read_text(encoding="utf-8"), "元のまま")
         self.assertEqual(launchd.calls, [])
+
+    def test_staging_never_follows_a_symlink(self):
+        old = self.old_install()
+        target = self.dir / "elsewhere.txt"
+        target.write_text("元のまま", encoding="utf-8")
+        os.symlink(target, f"{self.path}.new")
+        launchd = self.fake(loaded=[self.LABEL])
+        with mock.patch("sys.stdout"):
+            service.install(self.args())
+        self.assertEqual(target.read_text(encoding="utf-8"), "元のまま")
+        self.assertFalse(os.path.islink(self.path))
+        self.assertNotEqual(Path(self.path).read_text(encoding="utf-8"), old)
+        self.assertEqual(launchd.loaded, {self.LABEL})
+
+    def test_rollback_never_follows_a_symlink(self):
+        old = self.old_install()
+        target = self.dir / "elsewhere.txt"
+        target.write_text("元のまま", encoding="utf-8")
+        os.symlink(target, f"{self.path}.new")
+        self.fake(loaded=[self.LABEL], fail={"bootstrap": [5]})
+        with self.assertRaises(common.DiscordError):
+            service.install(self.args())
+        self.assertEqual(target.read_text(encoding="utf-8"), "元のまま")
+        self.assertEqual(Path(self.path).read_text(encoding="utf-8"), old)
+        self.assertFalse(os.path.islink(self.path))
 
     def test_refuses_a_plist_of_another_label(self):
         os.makedirs(service.PLIST_DIR)
@@ -407,6 +459,20 @@ class LaunchctlTest(Temporary):
             service.uninstall(self.args())
         self.assertTrue(os.path.exists(self.path))
         self.assertEqual(launchd.loaded, {self.LABEL})
+
+    def test_print_error_is_not_taken_as_unloaded(self):
+        # print が「見つからない」（113）以外で失敗したら、登録があるかは分からない。plist を消さない。
+        self.old_install()
+        launchd = self.fake(loaded=[self.LABEL], fail={"print": 5})
+        with self.assertRaisesRegex(common.DiscordError, "終了コード 5"):
+            service.uninstall(self.args())
+        self.assertTrue(os.path.exists(self.path))
+        self.assertEqual(launchd.loaded, {self.LABEL})
+        self.assertNotIn("bootout", [call[0] for call in launchd.calls])
+        with self.assertRaisesRegex(common.DiscordError, "終了コード 5"):
+            service.install(self.args())
+        self.assertEqual(os.listdir(service.PLIST_DIR), [f"{self.LABEL}.plist"])
+        self.assertNotIn("bootstrap", [call[0] for call in launchd.calls])
 
     def test_status_lines_are_the_job_itself(self):
         printed = "gui/501/x = {\n\tstate = running\n\tpid = 12\n\tendpoints = {\n\t\tstate = active\n\t}\n}\n"
@@ -541,7 +607,7 @@ class RunTest(Temporary):
         holder = os.open(service.lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(holder, fcntl.LOCK_EX)
         result = []
-        worker = threading.Thread(target=lambda: result.append(service.update_failures(self.clock[0])))
+        worker = threading.Thread(target=lambda: result.append(service.update_failures()))
         worker.start()
         worker.join(0.3)
         self.assertTrue(worker.is_alive())  # ほかの wrapper が持っているあいだは、読みも書きもしない
@@ -551,6 +617,27 @@ class RunTest(Temporary):
         worker.join(5)
         self.assertEqual(result, [(False, 1)])
         self.assertEqual(len(service.load_state()["failures"]), 1)
+
+    def test_time_is_read_inside_the_lock(self):
+        # A が時刻を取ってから待つあいだに B が先に起こすと、A は B の記録を未来のものとして消し、2 通送っていた。
+        service.save_state({"failures": [990, 995], "last_notice": None})
+        self.clock[0] = 1000  # A がロックの前に読んでいたら、この時刻になる
+        holder = os.open(service.lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        result = []
+        worker = threading.Thread(target=lambda: result.append(service.update_failures()))
+        worker.start()
+        worker.join(0.3)
+        # B がロックの中で、時刻 1001 で記録して、起こすと決める。
+        state = service.load_state()
+        self.assertTrue(service.record_failure(state, 1001))
+        service.save_state(state)
+        self.clock[0] = 1002
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+        worker.join(5)
+        self.assertEqual(result[0][0], False)
+        self.assertEqual(service.load_state()["last_notice"], 1001)
 
     def test_log_thread_failure_counts(self):
         with mock.patch.object(service.RotatingLog, "write", side_effect=OSError(28, "full")):

@@ -335,7 +335,8 @@ discord/service uninstall  # 外す
 - ラベルは `com.mujin-geinou.discord-listen`（`--label` で変えられる）。plist は `~/Library/LaunchAgents/<ラベル>.plist` に置く。
 - `install` は、入れ直しにも使う。新しい plist を一時ファイルに書けたことを確かめてから、前の登録を外して置き換える。読み込み（`launchctl bootstrap`）に失敗したら、前の plist と登録に戻して、エラーにする。前の版が無ければ、置いた plist を消す。
 - そのラベルの plist がシンボリックリンクのとき、ほかのジョブの plist（`Label` が違う）か読めない plist のときは、何もせずに断る。
-- `uninstall` は、登録を外せたとき（もともと読み込まれていないときを含む）だけ plist を消す。`launchctl bootout` に失敗して登録が残っているときは、plist を残してエラーにする。
+- `uninstall` は、登録を外せたとき（もともと読み込まれていないときを含む）だけ plist を消す。`launchctl bootout` に失敗して登録が残っているときは、plist を残してエラーにする。`launchctl print` が「見つからない」（終了コード 113）以外で失敗して、登録があるかを確かめられないときも、`install` と `uninstall` は何も変えずにエラーにする。
+- 新しい plist は、同じディレクトリに新しく作った一時ファイル（既にあるファイルやシンボリックリンクはたどらない）に書いてから置き換える。
 - plist は、ひな形 `launchd.plist.template` を、`install` を実行した Mac の値（python と Orca の CLI のパス、リポジトリの場所、ホーム）で埋めて作る。この Mac 固有のパスは、リポジトリには入らない。
 - 受信係を動かすのは、`install` を実行したチェックアウト（そのチェックアウトの `discord/listen` と `discord/config.local.json`）。チェックアウトを動かしたり消したりしたら、残るチェックアウトで `install` し直す。
 - python は、`install` を実行したときの python（`discord/service` を動かした python）を使う。python を入れ替えたら、`install` し直す。
@@ -370,10 +371,10 @@ Orca の CLI は、送り主の手がかり（`ORCA_AGENT_SESSION_ID`、`ORCA_TE
 ### 止まったときに起きること
 
 - 受信係が止まると、launchd が起動し直す（KeepAlive）。すぐ落ちるのを繰り返すときは、30 秒あける（ThrottleInterval）。
-- 0 以外の終了コードで止まったとき（起動できなかったときを含む）だけ、失敗として数える。`launchctl` で止めたとき、SIGTERM で止めたときは数えない。数えた時刻は `~/Library/Caches/ai-talent-agency-discord/service-state.json` に持つ。読み書きは、同じ場所の `service-state.lock` のロックの中で 1 つずつ行う。
+- 0 以外の終了コードで止まったとき（起動できなかったときを含む）だけ、失敗として数える。`launchctl` で止めたとき、SIGTERM で止めたときは数えない。数えた時刻は `~/Library/Caches/ai-talent-agency-discord/service-state.json` に持つ。読み書きは、同じ場所の `service-state.lock` のロックの中で 1 つずつ行う。時刻もロックを取ってから読む。
 - 10 分のあいだに 3 回失敗したら、設定ファイルの `service.notify_bot` のボット（一次請け）を、`orca orchestration send --type handoff` で起こす。`service.notify_chat` があれば、そのチャットに送る。起こすのは 1 時間に 1 回まで。`service.notify_bot` が無ければ、起こさずに `service.log` に書くだけ。
 - 起こした時刻を保存できなかったときは、起こさない（保存できないまま送ると、起動し直すたびに送ってしまう）。
-- 記録の形が違うとき（配列でない、数でない、有限でない、負の時刻）は、その値を捨てる。いまより後の時刻の記録は、時計が戻ったものとして捨てる。1 時間の抑えが長く続かないようにするため。
+- 記録の形が違うとき（配列でない、数でない、有限でない、負の時刻、西暦 5000 年ごろより後の時刻）は、その値を捨てる。いまより後の時刻の記録は、時計が戻ったものとして捨てる。1 時間の抑えが長く続かないようにするため。
 - 起こす文面には、ログの文字を写さない。`listen.err.log` の末尾（64 KiB まで、50 行まで）の行を、決まった種類（「キーチェーンからトークンを読めない」「Discord を読めなかった」など）に分けて、最後の行の種類と、種類ごとの行数だけを書く。ログには、スレッドの名前など Discord から来る外部の入力（閉じ括弧を含むものもありうる）、ID、この Mac のパスが混ざるため。中身はログで見る。
 - 受信係が 2 つ同時に動こうとすると、後のほうが「すでに動いています」で止まる。launchd の下のほうなら、これも失敗に数える（手で動かしている受信係を止め忘れたときに、知らせが来る）。
 - python そのものが起動できないなど、`service run` が動けないときは、数えることも起こすこともできない。`discord/service status` の「launchd: last exit code」で分かる。

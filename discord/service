@@ -137,8 +137,21 @@ def render(label, command, keep_alive, log_name, python, orca):
     return text
 
 
+# launchctl print が「そのジョブは無い」ときに返す終了コード（この Mac の launchctl で確かめた）。
+NOT_FOUND = 113
+
+
 def loaded(label):
-    return launchctl("print", f"{domain()}/{label}").returncode == 0
+    """読み込まれているかを返す。分からないとき（見つからない以外の失敗）は、エラーにする。"""
+    result = launchctl("print", f"{domain()}/{label}")
+    if result.returncode == 0:
+        return True
+    if result.returncode == NOT_FOUND:
+        return False
+    raise common.DiscordError(
+        f"launchctl print が終了コード {result.returncode} で失敗し、登録があるかを確かめられません。"
+        "何も変えていません。"
+    )
 
 
 def check_existing(label, path):
@@ -158,12 +171,24 @@ def check_existing(label, path):
     return old
 
 
+def stage(path, data):
+    """path と同じディレクトリに、新しく作った一時ファイル（O_EXCL。既にあるものやリンクはたどらない）に書く。"""
+    directory, name = os.path.split(path)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".new", dir=directory)
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            file.write(data)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(temporary)
+        raise
+    return temporary
+
+
 def write_file(path, data):
     """一時ファイルに書いてから置き換える。途中で失敗しても、元のファイルは残る。"""
-    temporary = f"{path}.new"
+    temporary = stage(path, data)
     try:
-        with open(temporary, "wb") as file:
-            file.write(data)
         os.replace(temporary, path)
     except OSError:
         with contextlib.suppress(OSError):
@@ -191,23 +216,27 @@ def load(label, text):
     old = check_existing(label, path)
     data = text.encode("utf-8")
     # 先に書けることを確かめる（前の登録はまだ外さない）。
-    staged = f"{path}.new"
     try:
-        with open(staged, "wb") as file:
-            file.write(data)
+        staged = stage(path, data)
     except OSError as error:
-        with contextlib.suppress(OSError):
-            os.remove(staged)
         raise common.DiscordError(f"plist を書けません（{error.strerror}）。前の登録はそのままです。") from None
-    was_loaded = bootout(label)
+    try:
+        was_loaded = bootout(label)
+    except common.DiscordError:
+        os.remove(staged)
+        raise
     try:
         os.replace(staged, path)
     except OSError as error:
         with contextlib.suppress(OSError):
             os.remove(staged)
-        if was_loaded:
-            launchctl("bootstrap", domain(), path)
-        raise common.DiscordError(f"plist を置き換えられません（{error.strerror}）。前の登録に戻しました。") from None
+        if not was_loaded:
+            note = "前の plist はそのままです。"
+        elif launchctl("bootstrap", domain(), path).returncode == 0:
+            note = "前の登録に戻しました。"
+        else:
+            note = "前の登録を戻せず、登録が外れたままです。discord/service status で確かめてください。"
+        raise common.DiscordError(f"plist を置き換えられません（{error.strerror}）。{note}") from None
     result = launchctl("bootstrap", domain(), path)
     if result.returncode == 0:
         return path
@@ -364,9 +393,16 @@ def stamp(seconds):
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(seconds))
 
 
+# 時刻として受け付ける上限（西暦 5000 年ごろ）。巨大な整数を float にしようとして例外にならないよう、先に比べる。
+MAX_TIME = 10 ** 11
+
+
 def valid_time(value):
-    return (isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) and value >= 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float) and not math.isfinite(value):
+        return False
+    return 0 <= value < MAX_TIME
 
 
 def load_state():
@@ -423,12 +459,14 @@ def record_failure(state, at):
     return True
 
 
-def update_failures(at):
+def update_failures():
     """ロックの中で、失敗を記録して保存する。起こすべきかと、窓の中の回数を返す。
 
     保存できなかったときは起こさない。抑えの記録が残らないまま送ると、起動し直すたびに送ってしまう。
     """
     with state_lock():
+        # 時刻はロックを取ってから読む。先に読んで待つと、後から来た記録を未来のものとして消してしまう。
+        at = now()
         state = load_state()
         should = record_failure(state, at)
         try:
@@ -615,7 +653,7 @@ def run_listen(_args):
         log("受信係が終わりました。launchd が起動し直します。")
         return 0
     log(f"受信係が終了コード {code} で止まりました。launchd が起動し直します。")
-    should, recent = update_failures(now())
+    should, recent = update_failures()
     if should:
         notify(label, code, recent)
     return 1

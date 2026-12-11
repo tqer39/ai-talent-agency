@@ -344,7 +344,7 @@ Orca のターミナルなどで手で動かしている受信係から切り替
 ボットのトークンを入れ替えたとき（[`keychain/`](../keychain/) の手順）は、受信係を起動し直す。受信係は、トークンを起動したときにだけ読むため。入れたときのラベルを `<ラベル>` として（`--label` を付けずに入れたなら `com.mujin-geinou.discord-listen`）、`launchctl kickstart -k gui/$(id -u)/<ラベル>` で起動し直し、`discord/service status --label <ラベル>` で、`runs` が増えて `state = running` になったことを確かめる。起動し直す対象と確かめる対象は、同じラベルにする。
 
 - ラベルは `com.mujin-geinou.discord-listen`（`--label` で変えられる）。plist は `~/Library/LaunchAgents/<ラベル>.plist` に置く。
-- `install` は、入れ直しにも使う。新しい plist を一時ファイルに書けたことを確かめてから、前の登録を外して置き換える。読み込み（`launchctl bootstrap`）に失敗したら、前の plist と登録に戻して、エラーにする。前の版が無ければ、置いた plist を消す。
+- `install` は、入れ直しにも使う。新しい plist を一時ファイルに書けたことを確かめてから、前の登録を外して置き換える。前の登録を外したあとは、`launchctl print` で見えなくなるまで（経過時間で最大 10 秒）待ってから読み込む。読み込み（`launchctl bootstrap`）が終了コード 5 なら、1 秒おきに 5 回まで試す。5 は errno の EIO で、原因は launchctl が保証していない。この Mac で入れ直しの直後に一時的に出て、十数秒あとには通ったので、5 だけを数回やり直す。前の登録を外したあとに失敗したり中断されたりしたら、前の plist と登録に（同じやり直しで）できる限り戻し、戻せたかどうかを表示する。前の版が無ければ、置いた plist を消す。
 - そのラベルの plist がシンボリックリンクのとき、ほかのジョブの plist（`Label` が違う）か読めない plist のときは、何もせずに断る。
 - `uninstall` は、登録を外せたとき（もともと読み込まれていないときを含む）だけ plist を消す。`launchctl bootout` に失敗して登録が残っているときは、plist を残してエラーにする。`launchctl print` が「見つからない」（終了コード 113）以外で失敗して、登録があるかを確かめられないときも、`install` と `uninstall` は何も変えずにエラーにする。
 - 新しい plist は、同じディレクトリに新しく作った一時ファイル（既にあるファイルやシンボリックリンクはたどらない）に書いてから置き換える。

@@ -339,7 +339,9 @@ Orca のターミナルなどで手で動かしている受信係から切り替
 3. `discord/service install` で入れる。
 4. `discord/service status` で、`state = running` と、受信係のプロセスが 1 つだけあることを確かめる。
 
-ボットのトークンを入れ替えたとき（[`keychain/`](../keychain/) の手順）は、受信係を起動し直す。受信係は、トークンを起動したときにだけ読むため。`launchctl kickstart -k gui/$(id -u)/com.mujin-geinou.discord-listen` で起動し直し、`discord/service status` で、`runs` が増えて `state = running` になったことを確かめる。
+`--label` を付けて入れたときは、`try`、`install`、`status`、`uninstall` のすべてに、入れたときと同じ `--label <ラベル>` を付ける。付けないと、既定のラベル（`com.mujin-geinou.discord-listen`）のジョブを見る。
+
+ボットのトークンを入れ替えたとき（[`keychain/`](../keychain/) の手順）は、受信係を起動し直す。受信係は、トークンを起動したときにだけ読むため。入れたときのラベルを `<ラベル>` として（`--label` を付けずに入れたなら `com.mujin-geinou.discord-listen`）、`launchctl kickstart -k gui/$(id -u)/<ラベル>` で起動し直し、`discord/service status --label <ラベル>` で、`runs` が増えて `state = running` になったことを確かめる。起動し直す対象と確かめる対象は、同じラベルにする。
 
 - ラベルは `com.mujin-geinou.discord-listen`（`--label` で変えられる）。plist は `~/Library/LaunchAgents/<ラベル>.plist` に置く。
 - `install` は、入れ直しにも使う。新しい plist を一時ファイルに書けたことを確かめてから、前の登録を外して置き換える。読み込み（`launchctl bootstrap`）に失敗したら、前の plist と登録に戻して、エラーにする。前の版が無ければ、置いた plist を消す。

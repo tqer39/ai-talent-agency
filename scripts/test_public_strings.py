@@ -1,0 +1,175 @@
+"""偽物だけで、検出・例外の境界と index の検査を確かめる。"""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import check_public_strings as checker
+
+
+class RulesTest(unittest.TestCase):
+    def test_snowflake_boundaries(self):
+        for length in (17, 18, 19, 20):
+            with self.subTest(length=length):
+                self.assertIn("snowflake", checker.kinds("x" + "1" * length + "x"))
+        for length in (16, 21):
+            self.assertNotIn("snowflake", checker.kinds("1" * length))
+
+    def test_discord_addresses(self):
+        for domain in ("discord" + ".com", "discordapp" + ".com", "discord" + ".gg",
+                       "cdn.discordapp" + ".net", "canary.discord" + ".com",
+                       "discord" + ".gift", "discord" + ".new", "discord" + ".media"):
+            for prefix in ("https://", "http://", "//", ""):
+                self.assertIn("discord-url", checker.kinds(prefix + domain + "/example"))
+        self.assertNotIn("discord-url", checker.kinds("https://notdiscord" + ".com/example"))
+
+    def test_synthetic_repository_name(self):
+        name = "ai-talent-agency-" + "synthetic-fixture"
+        self.assertIn("repository-name", checker.kinds(name))
+        self.assertIn("repository-name", checker.kinds(name.upper()))
+        self.assertNotIn("repository-name", checker.kinds("ai-talent-agency"))
+
+    def test_json_and_percent_escaped_urls_are_detected(self):
+        url = "https://discord" + ".gg/example"
+        for value in (url.replace("/", "\\/"), url.replace("/", "%2F"),
+                      url.replace("d", "%64")):
+            self.assertIn("discord-url", checker.kinds(value))
+
+    def test_unicode_encoded_content_and_git_line_numbers(self):
+        for encoding in ("utf-8", "utf-16", "utf-32"):
+            text = "\v\u2028\r\n" + "1" * 18
+            self.assertEqual(['"fixture.txt":2: snowflake'],
+                             checker.check({"fixture.txt": text.encode(encoding)}, {}))
+
+    def test_hash_storage_cannot_contain_a_snowflake(self):
+        self.assertFalse(checker.kinds(checker.digest("作り物")))
+        self.assertTrue(all(len(part) == 8 for part in checker.digest("作り物").split(":")))
+
+    def allowance(self, line="1" * 18):
+        return {"path": "fixture.txt", "line": 1, "sha256": checker.digest(line),
+                "reason": "作り物の ID のテスト"}
+
+    def test_allowance_is_bound_to_exact_line_path_and_number(self):
+        text = "1" * 18
+        allowances = checker.load_allowances(json.dumps([self.allowance()]))
+        self.assertEqual([], checker.check({"fixture.txt": text.encode()}, allowances))
+        for files in ({"fixture.txt": (text + " changed").encode()},
+                      {"fixture.txt": ("\n" + text).encode()},
+                      {"other.txt": text.encode()}, {}):
+            self.assertTrue(checker.check(files, allowances))
+
+    def test_allowance_cannot_hide_another_line(self):
+        text = "1" * 18
+        allowances = checker.load_allowances(json.dumps([self.allowance()]))
+        result = checker.check({"fixture.txt": (text + "\n" + text).encode()}, allowances)
+        self.assertEqual(['"fixture.txt":2: snowflake'], result)
+
+    def test_malformed_or_duplicate_allowances_fail(self):
+        for data in ({}, [self.allowance(), self.allowance()],
+                     [dict(self.allowance(), line=0)], [dict(self.allowance(), reason="")],
+                     [{"skip": True}],
+                     [dict(self.allowance(), sha256="bad")]):
+            with self.subTest(data=data):
+                with self.assertRaises(checker.CheckError):
+                    checker.load_allowances(json.dumps(data))
+
+    def test_filenames_and_binary_content_are_checked_without_exposing_values(self):
+        secret = "1" * 18
+        result = checker.check({secret + ".txt": b"\x00" + secret.encode()}, {})
+        self.assertEqual(2, len(result))
+        self.assertNotIn(secret, "\n".join(result))
+
+
+class IndexTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        # 親プロセスが lefthook 内でも、テスト用の index とフックだけを使う。
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        self.git("init", "-q")
+        self.write(checker.ALLOWANCES, "[]\n")
+        self.git("add", checker.ALLOWANCES)
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, env=self.env,
+                              capture_output=True, check=True)
+
+    def write(self, path, text):
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+    def run_check(self, *args):
+        return subprocess.run([sys.executable, str(Path(checker.__file__).resolve()), *args],
+                              cwd=self.root, env=self.env, capture_output=True, text=True)
+
+    def test_staged_bad_content_fails_even_when_worktree_is_clean(self):
+        for text in ("1" * 18, "ai-talent-agency-" + "synthetic-fixture",
+                     "https://discord" + ".gg/example"):
+            self.write("fixture.txt", text)
+            self.git("add", "fixture.txt")
+            self.write("fixture.txt", "safe\n")
+            result = self.run_check()
+            self.assertEqual(1, result.returncode)
+            self.assertIn('"fixture.txt":1:', result.stderr)
+            self.assertNotIn(text, result.stderr)
+
+    def test_unstaged_allowance_cannot_hide_staged_content(self):
+        text = "1" * 18
+        self.write("fixture.txt", text)
+        self.git("add", "fixture.txt")
+        entry = {"path": "fixture.txt", "line": 1,
+                 "sha256": checker.digest(text), "reason": "作り物"}
+        self.write(checker.ALLOWANCES, json.dumps([entry]))
+        self.assertEqual(1, self.run_check().returncode)
+        self.git("add", checker.ALLOWANCES)
+        self.assertEqual(0, self.run_check().returncode)
+
+    def test_clean_index_passes_and_untracked_content_is_not_committed(self):
+        self.write("fixture.txt", "safe\n")
+        self.git("add", "fixture.txt")
+        self.write("untracked.txt", "1" * 18)
+        self.assertEqual(0, self.run_check().returncode)
+
+    def test_missing_allowances_and_skip_arguments_fail(self):
+        self.assertEqual(1, self.run_check("--skip").returncode)
+        self.git("rm", "--cached", "-f", checker.ALLOWANCES)
+        self.assertEqual(1, self.run_check().returncode)
+
+    def test_symlink_target_is_checked_without_reading_target(self):
+        (self.root / "link").symlink_to("1" * 18)
+        self.git("add", "link")
+        self.assertEqual(1, self.run_check().returncode)
+
+    def test_submodule_fails_instead_of_skipping_its_content(self):
+        oid = self.git("hash-object", "-w", "--stdin").stdout.decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "160000", oid, "module")
+        self.assertEqual(1, self.run_check().returncode)
+
+    def test_invalid_utf8_paths_fail_closed(self):
+        oid = self.git("hash-object", "-w", "--stdin").stdout.strip()
+        records = b""
+        for suffix in (b"\x80", b"\x81"):
+            records += b"100644 " + oid + b"\tfixture-" + suffix + b"\n"
+        subprocess.run(["git", "update-index", "--index-info"], cwd=self.root,
+                       env=self.env, input=records, capture_output=True, check=True)
+        result = self.run_check()
+        self.assertEqual(1, result.returncode)
+        self.assertIn("UTF-8", result.stderr)
+
+    def test_unmerged_index_fails_closed(self):
+        oid = self.git("hash-object", "-w", "--stdin").stdout.decode().strip()
+        result = subprocess.run(["git", "update-index", "--index-info"], cwd=self.root,
+                                env=self.env, input=f"100644 {oid} 1\tconflict.txt\n".encode(),
+                                capture_output=True)
+        self.assertEqual(0, result.returncode)
+        self.assertEqual(1, self.run_check().returncode)
+
+
+if __name__ == "__main__":
+    unittest.main()

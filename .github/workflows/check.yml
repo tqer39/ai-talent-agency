@@ -1,0 +1,31 @@
+name: 検査
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 公開文字列・テスト・台帳
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: 公開文字列の検査
+        run: python3 scripts/check_public_strings.py
+      - name: 回帰テストと既存テスト
+        run: |
+          for directory in scripts discord avatar keychain ledger; do
+            python3 -m unittest discover -s "$directory" -v || exit 1
+          done
+      - name: 台帳の整合性
+        run: ledger/check

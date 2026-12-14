@@ -52,5 +52,7 @@
   {"path": "meetings/2026-12-03-chorus-selection-meeting.md", "line": 6, "sha256": "27672811:328615d8:d68385df:bc3dfe18:47f2dcff:31c063e2:40b68d4a:973098d2", "reason": "当時の会議記録を保持する既存の決まり。新規の ID の追加は認めない"},
   {"path": "meetings/2026-12-03-full-song-meeting.md", "line": 6, "sha256": "964ceb08:efac993f:082e652a:8146a16e:694968c7:eef8893b:debcea97:fa9eebea", "reason": "当時の会議記録を保持する既存の決まり。新規の ID の追加は認めない"},
   {"path": "meetings/2026-12-03-talent-01-direction-meeting.md", "line": 6, "sha256": "fd2b76f9:cccce16b:bce2f192:9d04ff5d:108d2f66:4d0b1c68:838f7506:5a2b76a0", "reason": "当時の会議記録を保持する既存の決まり。新規の ID の追加は認めない"},
-  {"path": "meetings/2026-12-03-tool-conditions-meeting.md", "line": 6, "sha256": "7724e5f9:94491acc:4765e339:68aff059:9aff0262:f0d8b701:a2b3c928:a8a4a68d", "reason": "当時の会議記録を保持する既存の決まり。新規の ID の追加は認めない"}
+  {"path": "meetings/2026-12-03-tool-conditions-meeting.md", "line": 6, "sha256": "7724e5f9:94491acc:4765e339:68aff059:9aff0262:f0d8b701:a2b3c928:a8a4a68d", "reason": "当時の会議記録を保持する既存の決まり。新規の ID の追加は認めない"},
+  {"path": "skills/add-member/SKILL.md", "line": 40, "sha256": "b1f3d731:d5b7ca69:731b9b58:875eafe7:65a36de0:5d6a74ae:c39ea4e7:401de165", "reason": "既存のキーチェーンのサービス名の説明"},
+  {"path": "skills/add-member/SKILL.md", "line": 70, "sha256": "6834b8a1:0f2adbb6:75ad24a9:76790d82:f635202e:51bee9ef:eb3f1609:7ad1abf8", "reason": "Discord の公開公式ドキュメントを指す参照"}
 ]

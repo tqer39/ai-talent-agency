@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""公開を止める文字列を Git の index 全体から検査する。値そのものは表示しない。"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+ALLOWANCES = "scripts/public-string-allowances.json"
+RULES = {
+    "snowflake": re.compile(r"(?<![0-9])[0-9]{17,20}(?![0-9])"),
+    "discord-url": re.compile(
+        r"(?i)(?<![a-z0-9.-])(?:https?://)?(?:[a-z0-9-]+\.)*"
+        r"(?:discord(?:app)?\.(?:com|net)|discord\.(?:gg|gift|gifts|new|media))"
+        r"(?=[/:?#\s\"'<>)]|$)[^\s\"'<>)]*"
+    ),
+    # 接尾辞を全部拾うことで、伏せる名前自体を設定に書かずに済む。
+    "repository-name": re.compile(r"(?i)ai-talent-agency-[a-z0-9][a-z0-9_.-]*"),
+}
+
+
+class CheckError(Exception):
+    """入力を検査できないときも成功にしない。"""
+
+
+def git(*args):
+    result = subprocess.run(["git", *args], capture_output=True, check=False)
+    if result.returncode:
+        raise CheckError("Git の index を読めません。競合やリポジトリの状態を確認してください。")
+    return result.stdout
+
+
+def digest(line):
+    return hashlib.sha256(line.encode("utf-8")).hexdigest()
+
+
+def kinds(text):
+    return [name for name, pattern in RULES.items() if pattern.search(text)]
+
+
+def safe_path(path):
+    for pattern in RULES.values():
+        path = pattern.sub("[伏せた文字列]", path)
+    return json.dumps(path, ensure_ascii=False)
+
+
+def load_allowances(data):
+    try:
+        entries = json.loads(data)
+        if not isinstance(entries, list):
+            raise ValueError
+        result = {}
+        for entry in entries:
+            if set(entry) != {"path", "line", "sha256", "reason"}:
+                raise ValueError
+            path, line = entry["path"], entry["line"]
+            if (not isinstance(path, str) or not path or "\n" in path
+                    or type(line) is not int or line < 1
+                    or not isinstance(entry["sha256"], str)
+                    or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+                    or not isinstance(entry["reason"], str) or not entry["reason"].strip()
+                    or (path, line) in result):
+                raise ValueError
+            result[path, line] = entry
+        return result
+    except (ValueError, TypeError, KeyError):
+        raise CheckError("行の例外指定が不正です。path・line・sha256・reason を確認してください。") from None
+
+
+def check(files, allowances):
+    problems = []
+    used = set()
+    for path, content in files.items():
+        # ファイル名と symlink のリンク先も公開される。リンク先の実体は読まない。
+        for kind in kinds(path):
+            problems.append(f"{safe_path(path)}:0: {kind}（ファイル名）")
+        for number, line in enumerate(content.decode("utf-8", errors="replace").splitlines(), 1):
+            found = kinds(line)
+            key = path, number
+            allowance = allowances.get(key)
+            if allowance and found and digest(line) == allowance["sha256"]:
+                used.add(key)
+                continue
+            for kind in found:
+                problems.append(f"{safe_path(path)}:{number}: {kind}")
+    for path, number in allowances.keys() - used:
+        problems.append(f"{safe_path(path)}:{number}: 例外の行が変わったか、例外が不要になっています")
+    return sorted(problems)
+
+
+def index_files():
+    files = {}
+    for record in git("ls-files", "--stage", "-z").split(b"\0"):
+        if not record:
+            continue
+        metadata, path_bytes = record.split(b"\t", 1)
+        mode, oid, stage = metadata.split()
+        if stage != b"0" or mode not in (b"100644", b"100755", b"120000"):
+            raise CheckError("競合中のファイルか submodule があり、全内容を検査できません。")
+        path = path_bytes.decode("utf-8", errors="replace")
+        files[path] = git("cat-file", "blob", oid.decode("ascii"))
+    return files
+
+
+def main():
+    try:
+        if len(sys.argv) != 1:
+            raise CheckError("引数は受け付けません。検査の除外・停止オプションはありません。")
+        root = git("rev-parse", "--show-toplevel").decode().strip()
+        os.chdir(root)
+        files = index_files()
+        if ALLOWANCES not in files:
+            raise CheckError("行の例外指定が index にありません。設定もステージしてください。")
+        problems = check(files, load_allowances(files[ALLOWANCES]))
+        if problems:
+            print("公開文字列の検査: 失敗（値は表示しません）", file=sys.stderr)
+            print("\n".join(problems), file=sys.stderr)
+            return 1
+        print(f"公開文字列の検査: 成功（index の {len(files)} ファイル）")
+        return 0
+    except (CheckError, OSError) as error:
+        message = str(error) if isinstance(error, CheckError) else "ファイルまたはコマンドを読めません。"
+        print(f"公開文字列の検査: {message}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,4 @@
+pre-commit:
+  commands:
+    public-strings:
+      run: python3 scripts/check_public_strings.py

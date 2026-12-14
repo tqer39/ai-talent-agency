@@ -1,6 +1,5 @@
 """偽物だけで、検出・例外の境界と index の検査を確かめる。"""
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -34,6 +33,22 @@ class RulesTest(unittest.TestCase):
         self.assertIn("repository-name", checker.kinds(name.upper()))
         self.assertNotIn("repository-name", checker.kinds("ai-talent-agency"))
 
+    def test_json_and_percent_escaped_urls_are_detected(self):
+        url = "https://discord" + ".gg/example"
+        for value in (url.replace("/", "\\/"), url.replace("/", "%2F"),
+                      url.replace("d", "%64")):
+            self.assertIn("discord-url", checker.kinds(value))
+
+    def test_unicode_encoded_content_and_git_line_numbers(self):
+        for encoding in ("utf-8", "utf-16", "utf-32"):
+            text = "\v\u2028\r\n" + "1" * 18
+            self.assertEqual(['"fixture.txt":2: snowflake'],
+                             checker.check({"fixture.txt": text.encode(encoding)}, {}))
+
+    def test_hash_storage_cannot_contain_a_snowflake(self):
+        self.assertFalse(checker.kinds(checker.digest("作り物")))
+        self.assertTrue(all(len(part) == 8 for part in checker.digest("作り物").split(":")))
+
     def allowance(self, line="1" * 18):
         return {"path": "fixture.txt", "line": 1, "sha256": checker.digest(line),
                 "reason": "作り物の ID のテスト"}
@@ -56,7 +71,7 @@ class RulesTest(unittest.TestCase):
     def test_malformed_or_duplicate_allowances_fail(self):
         for data in ({}, [self.allowance(), self.allowance()],
                      [dict(self.allowance(), line=0)], [dict(self.allowance(), reason="")],
-                     [dict(self.allowance(), path="*") , {"skip": True}],
+                     [{"skip": True}],
                      [dict(self.allowance(), sha256="bad")]):
             with self.subTest(data=data):
                 with self.assertRaises(checker.CheckError):
@@ -109,7 +124,7 @@ class IndexTest(unittest.TestCase):
         self.write("fixture.txt", text)
         self.git("add", "fixture.txt")
         entry = {"path": "fixture.txt", "line": 1,
-                 "sha256": hashlib.sha256(text.encode()).hexdigest(), "reason": "作り物"}
+                 "sha256": checker.digest(text), "reason": "作り物"}
         self.write(checker.ALLOWANCES, json.dumps([entry]))
         self.assertEqual(1, self.run_check().returncode)
         self.git("add", checker.ALLOWANCES)
@@ -134,6 +149,25 @@ class IndexTest(unittest.TestCase):
     def test_submodule_fails_instead_of_skipping_its_content(self):
         oid = self.git("hash-object", "-w", "--stdin").stdout.decode().strip()
         self.git("update-index", "--add", "--cacheinfo", "160000", oid, "module")
+        self.assertEqual(1, self.run_check().returncode)
+
+    def test_invalid_utf8_paths_fail_closed(self):
+        oid = self.git("hash-object", "-w", "--stdin").stdout.strip()
+        records = b""
+        for suffix in (b"\x80", b"\x81"):
+            records += b"100644 " + oid + b"\tfixture-" + suffix + b"\n"
+        subprocess.run(["git", "update-index", "--index-info"], cwd=self.root,
+                       env=self.env, input=records, capture_output=True, check=True)
+        result = self.run_check()
+        self.assertEqual(1, result.returncode)
+        self.assertIn("UTF-8", result.stderr)
+
+    def test_unmerged_index_fails_closed(self):
+        oid = self.git("hash-object", "-w", "--stdin").stdout.decode().strip()
+        result = subprocess.run(["git", "update-index", "--index-info"], cwd=self.root,
+                                env=self.env, input=f"100644 {oid} 1\tconflict.txt\n".encode(),
+                                capture_output=True)
+        self.assertEqual(0, result.returncode)
         self.assertEqual(1, self.run_check().returncode)
 
 

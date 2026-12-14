@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from urllib.parse import unquote
 
 ALLOWANCES = "scripts/public-string-allowances.json"
 RULES = {
@@ -33,14 +34,18 @@ def git(*args):
 
 
 def digest(line):
-    return hashlib.sha256(line.encode("utf-8")).hexdigest()
+    value = hashlib.sha256(line.encode("utf-8")).hexdigest()
+    # ハッシュ自身に長い数字列が偶然現れても、例外を再帰的に増やさずに済む。
+    return ":".join(value[i:i + 8] for i in range(0, 64, 8))
 
 
 def kinds(text):
+    text = unquote(text.replace("\\/", "/"))
     return [name for name, pattern in RULES.items() if pattern.search(text)]
 
 
 def safe_path(path):
+    path = unquote(path.replace("\\/", "/"))
     for pattern in RULES.values():
         path = pattern.sub("[伏せた文字列]", path)
     return json.dumps(path, ensure_ascii=False)
@@ -59,7 +64,7 @@ def load_allowances(data):
             if (not isinstance(path, str) or not path or "\n" in path
                     or type(line) is not int or line < 1
                     or not isinstance(entry["sha256"], str)
-                    or not re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+                    or not re.fullmatch(r"(?:[a-f0-9]{8}:){7}[a-f0-9]{8}", entry["sha256"])
                     or not isinstance(entry["reason"], str) or not entry["reason"].strip()
                     or (path, line) in result):
                 raise ValueError
@@ -69,6 +74,17 @@ def load_allowances(data):
         raise CheckError("行の例外指定が不正です。path・line・sha256・reason を確認してください。") from None
 
 
+def lines(content):
+    encoding = "utf-8"
+    if content.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        encoding = "utf-32"
+    elif content.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    # Git の行番号に合わせて LF で区切り、CRLF の CR だけを外す。
+    text = content.decode(encoding, errors="replace")
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
 def check(files, allowances):
     problems = []
     used = set()
@@ -76,7 +92,7 @@ def check(files, allowances):
         # ファイル名と symlink のリンク先も公開される。リンク先の実体は読まない。
         for kind in kinds(path):
             problems.append(f"{safe_path(path)}:0: {kind}（ファイル名）")
-        for number, line in enumerate(content.decode("utf-8", errors="replace").splitlines(), 1):
+        for number, line in enumerate(lines(content), 1):
             found = kinds(line)
             key = path, number
             allowance = allowances.get(key)
@@ -99,7 +115,10 @@ def index_files():
         mode, oid, stage = metadata.split()
         if stage != b"0" or mode not in (b"100644", b"100755", b"120000"):
             raise CheckError("競合中のファイルか submodule があり、全内容を検査できません。")
-        path = path_bytes.decode("utf-8", errors="replace")
+        try:
+            path = path_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            raise CheckError("UTF-8 でないファイル名があり、全ファイルを区別して検査できません。") from None
         files[path] = git("cat-file", "blob", oid.decode("ascii"))
     return files
 

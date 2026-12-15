@@ -39,6 +39,7 @@ VALUES = {
     "talent-01": "value-talent-01-NOT-REAL",
     "general-affairs": "value-general-affairs-NOT-REAL",
     "composer": "value-composer-NOT-REAL",
+    "identity": "value-identity-NOT-REAL",
 }
 # 対応表（map.json）の、「まだ」（pending）ではない項目の件数。メンバーが増えたら VALUES に足す。
 TOTAL = len(VALUES)

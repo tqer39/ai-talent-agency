@@ -19,8 +19,11 @@
 | プロデューサー（producer）、総務（general-affairs） | president が決める |
 | 社長（president） | ほかの 3 人（producer、talent-01、general-affairs）が案を出し、オーナーが選ぶ |
 | 作曲（composer） | 未定 |
+| 名乗りの係（identity） | 未定 |
 
 作曲（composer）は、この分け方が決まった後に加わった（2026-12-05）。composer の名前を誰が決めるかと、composer が社長の名前の案を出す側に入るかは、オーナーが決めていないので未定。下の共通の決まりは、composer にも効く。
+
+名乗りの係（identity）も、この分け方が決まった後に加わった（2026-12-15）。identity の名前を誰が決めるかと、identity が社長の名前の案を出す側に入るかは、オーナーが決めていないので未定。下の共通の決まりは、identity にも効く。
 
 共通の決まり。
 

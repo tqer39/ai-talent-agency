@@ -73,6 +73,8 @@ cp discord/config.example.json discord/config.local.json
 
 `discord/config.local.json` の `channels` に、チャンネル名とチャンネル ID の対応を書く。このファイルは `.gitignore` に入っていて、Git には入らない。実在のサーバー ID とチャンネル ID をリポジトリに入れない。
 
+見本の `listen.orca_bots` には、トークンをまだキーチェーンに入れていないメンバーも載っている（いまは `identity`。2026-12-15）。`listen` は起動するときに `orca_bots` の全員のトークンを読み、1 人でも無いと起動しない。写した `config.local.json` からは、トークンがキーチェーンに入るまで、そのメンバーを消しておく。見本からは消さない（型番をそろえるため。`ledger/check` が確かめる）。
+
 | キー | 意味 |
 | --- | --- |
 | `channels` | チャンネル名とチャンネル ID の対応 |

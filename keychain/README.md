@@ -56,6 +56,7 @@ security add-generic-password -s ai-talent-agency-op -a service-account -w
 | `discord-talent-01` | タレントのボットのトークン | `ai-talent-agency-discord` / `talent-01` |
 | `discord-general-affairs` | 総務のボットのトークン | `ai-talent-agency-discord` / `general-affairs` |
 | `discord-composer` | 作曲のボットのトークン | `ai-talent-agency-discord` / `composer` |
+| `discord-identity` | 名乗りの係のボットのトークン。ボットのアプリをまだ作っていないので、アイテムもまだ無い（2026-12-15）。対応表では「まだ」（`pending`）にしてある | `ai-talent-agency-discord` / `identity` |
 
 ### 5. 写して、確かめる
 
@@ -78,6 +79,7 @@ keychain/sync
 写しました: discord-talent-01（キーチェーン ai-talent-agency-discord / talent-01）
 写しました: discord-general-affairs（キーチェーン ai-talent-agency-discord / general-affairs）
 写しました: discord-composer（キーチェーン ai-talent-agency-discord / composer）
+まだ: discord-identity（キーチェーン ai-talent-agency-discord / identity）。1Password にアイテムが無いので、読んでいません。
 5 件のうち 5 件を写しました。
 ```
 
@@ -168,6 +170,7 @@ Apple の公開ソース（`SecurityTool/macOS/security.c` の `MAX_LINE_LEN`）
 
 - `keychain/sync` と `keychain/sync --check` は、オーナーが実際の 1Password とキーチェーンで実行し、対応表の 4 件とも写せて一致した（3 件は 2026-12-03 の朝、4 件目は総務の加入後）。5 件目（`discord-composer`、2026-12-05 に対応表に足した）は、まだ写していない。
 - `discord-composer` は、オーナーが 2026-12-14 に 1Password の保管庫 `mujin-geinou` にアイテムを作り、`credential` 欄にトークンを保存したと回答したため、対応表の `pending` を外した。実際の同期はまだ実行しておらず、この変更の PR のマージ後に実行する。「まだ」の項目を飛ばす動きは、テストで確かめただけで、実際の 1Password とキーチェーンでは確かめていない。
+- `discord-identity`（2026-12-15 に対応表に足した）は、対応表で「まだ」（`"pending": true`）にしてある。ボットのアプリをまだ作っていないので、まだ写していない。1Password にアイテムを作ったら、`pending` を消してから `keychain/sync` を実行する。
 
 ## 未確認の点
 

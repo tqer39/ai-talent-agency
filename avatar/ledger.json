@@ -20,9 +20,11 @@
     "identity": {
       "command": "avatar/make",
       "created_on": "2026-12-15",
+      "discord_avatar": "b4eb497db285e748c30c8e93dfe13d9d",
       "file": "avatar/provisional/identity.png",
       "hue": 62,
       "kind": "provisional",
+      "set_at": "2026-12-17T07:50:40+09:00",
       "sha256": "ea194704db7533ebd3534d0766debf3759042fbc9ab76e5888eca06d45b09b05"
     },
     "president": {

@@ -170,9 +170,9 @@ Apple の公開ソース（`SecurityTool/macOS/security.c` の `MAX_LINE_LEN`）
 
 ## 実物で確かめたこと
 
-- `keychain/sync` と `keychain/sync --check` は、オーナーが実際の 1Password とキーチェーンで実行し、対応表の 4 件とも写せて一致した（3 件は 2026-12-03 の朝、4 件目は総務の加入後）。5 件目（`discord-composer`、2026-12-05 に対応表に足した）は、まだ写していない。
-- `discord-composer` は、オーナーが 2026-12-14 に 1Password の保管庫 `mujin-geinou` にアイテムを作り、`credential` 欄にトークンを保存したと回答したため、対応表の `pending` を外した。実際の同期はまだ実行しておらず、この変更の PR のマージ後に実行する。「まだ」の項目を飛ばす動きは、テストで確かめただけで、実際の 1Password とキーチェーンでは確かめていない。
-- `discord-identity`（2026-12-15 に対応表に足した）は、オーナーが 2026-12-16 に 1Password の同名アイテムの `credential` 欄にトークンを保存済みと回答したため、対応表の `pending` を外した。実際の同期はまだ実行しておらず、この変更の PR のマージ後に実行する。受信係の稼働と会話の成功も未確認。
+- `keychain/sync` と `keychain/sync --check` は、オーナーが実際の 1Password とキーチェーンで実行し、対応表の 4 件とも写せて一致した（3 件は 2026-12-03 の朝、4 件目は総務の加入後）。5 件目（`discord-composer`、2026-12-05 に対応表に足した）と 6 件目（`discord-identity`）は、下の項目にある。
+- `discord-composer` は、オーナーが 2026-12-14 に 1Password の保管庫 `mujin-geinou` にアイテムを作り、`credential` 欄にトークンを保存したと回答したため、対応表の `pending` を外した。その後、2026-12-16 の一次請けの同期（下の `discord-identity` の項目）で、6 件の 1 つとして写し、一致した。「まだ」の項目を飛ばす動きは、テストで確かめただけで、実際の 1Password とキーチェーンでは確かめていない。
+- `discord-identity`（2026-12-15 に対応表に足した）は、オーナーが 2026-12-16 に 1Password の同名アイテムの `credential` 欄にトークンを保存済みと回答したため、対応表の `pending` を外した。その後、一次請けが 2026-12-16 に `keychain/sync` で対応表の 6 件を写し、`keychain/sync --check` で 6 件とも一致した（どちらも終了コード 0）。受信係の稼働と会話の成功は [`discord/`](../discord/README.md) にある。
 
 ## 未確認の点
 

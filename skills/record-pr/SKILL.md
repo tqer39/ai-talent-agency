@@ -221,8 +221,9 @@ git diff origin/main...HEAD -- members/ | grep -nE '^-- v[0-9]'
 git diff origin/main...HEAD | grep -nE '^\+.*([0-9]{17,20}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|discord(app)?\.com/|discord\.gg/)'
 
 # 決まり、型番、版、名前を変えたとき。古い記述が残っていないか。出てきた行を 1 つずつ読む。
-# 過去の会議記録と正史は、当時の記録なので外す
-git grep -n -e '<変える前の語>' -e '<変えた後の語>' -- . ':!meetings/' ':!canon/'
+# 外すのは、当時の記録（日付の付いた会議記録、正史の項目、改善活動の材料）だけ。
+# meetings/README.md や canon/README.md など、いまも使う案内は検索に残す
+git grep -n -e '<変える前の語>' -e '<変えた後の語>' -- . ':(exclude,glob)meetings/[0-9]*.md' ':!canon/history.md' ':!ledger/improvement/'
 
 # コミットの本文に AI 共同著者の行が無いか。何も表示されないこと
 git log --format=%B origin/main..HEAD | grep -niE '^co-authored-by:'

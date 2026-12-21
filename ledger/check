@@ -42,6 +42,7 @@ _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 _TABLE_SEPARATOR = re.compile(r"\|[\s:|-]+\|")
 _CELL_BORDER = re.compile(r"(?<!\\)\|")
 _DONE = ("済み", "一部", "まだ")
+_SEPARATOR_CELL = re.compile(r":?-{3,}:?")
 
 
 class CheckError(Exception):
@@ -368,21 +369,27 @@ def check_channels(repo, notes):
 
 
 def table_rows(text):
-    """表ごとに、(見出しの欄, [(行番号, 欄), ...]) を返す。区切りの行は除く。"""
-    tables, header = [], None
+    """表ごとに、(見出しの欄, [(行番号, 欄), ...]) を返す。
+
+    区切りの行として除くのは、見出しのすぐ次の、どの欄も「---」の並び（両端に「:」があってもよい）の行だけ。
+    全部の欄が空の行は、データの行として返す（空欄として表示するため）。
+    """
+    tables, header, after_header = [], None, False
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line.startswith("|"):
-            header = None
-            continue
-        if _TABLE_SEPARATOR.fullmatch(line):
+            header, after_header = None, False
             continue
         cells = [cell.strip() for cell in _CELL_BORDER.split(line.strip("|"))]
         if header is None:
-            header = cells
+            header, after_header = cells, True
             tables.append((header, []))
-        else:
-            tables[-1][1].append((number, cells))
+            continue
+        if after_header and all(_SEPARATOR_CELL.fullmatch(cell) for cell in cells):
+            after_header = False
+            continue
+        after_header = False
+        tables[-1][1].append((number, cells))
     return tables
 
 

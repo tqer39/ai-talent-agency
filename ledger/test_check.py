@@ -442,6 +442,14 @@ class CheckTest(unittest.TestCase):
         self.write("ledger/channels.md", channels_file(["会議室", "一般"]).replace("| 一般 | 未確認 |", "| 一般 | 未確認 | 余り |"))
         self.assert_one("台帳の欄", "ledger/channels.md", "欄の数が 3 で、見出しの 2 と違う")
 
+    def test_ledger_row_with_all_cells_empty(self):
+        self.write("ledger/channels.md", channels_file(["会議室", "一般"]).replace("| 一般 | 未確認 |", "|  |  |"))
+        problems = self.problems()
+        self.assertEqual(len(problems), 3, problems)
+        # 一般 の行を消したので、チャンネルの食い違いも 1 件出る。
+        self.assertIn("台帳の欄: ledger/channels.md の 6 行目の「名前」が空欄", problems)
+        self.assertIn("台帳の欄: ledger/channels.md の 6 行目の「役割」が空欄", problems)
+
     def test_ledger_readme_tables_are_not_checked(self):
         self.write("ledger/README.md", "# ledger\n\n| 項目 | 意味 |\n| --- | --- |\n| 型番 |  |\n")
         self.assertEqual(self.problems(), [])

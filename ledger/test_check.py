@@ -430,6 +430,59 @@ class CheckTest(unittest.TestCase):
         self.write("ledger/channels.md", "# チャンネル\n")
         self.assert_one("チャンネル", "表が無い")
 
+    def test_decisions_table_that_follows_the_rule(self):
+        self.write("ledger/decisions.md", decisions_file(*DECISION_ROWS))
+        self.assertEqual(self.problems(), [])
+
+    def test_empty_ledger_cell(self):
+        self.write("ledger/accounts.md", accounts_file(MEMBERS).replace("| beta | discord |", "| beta |  |"))
+        self.assert_one("台帳の欄", "ledger/accounts.md", "「サービス」が空欄")
+
+    def test_ledger_row_with_wrong_number_of_cells(self):
+        self.write("ledger/channels.md", channels_file(["会議室", "一般"]).replace("| 一般 | 未確認 |", "| 一般 | 未確認 | 余り |"))
+        self.assert_one("台帳の欄", "ledger/channels.md", "欄の数が 3 で、見出しの 2 と違う")
+
+    def test_ledger_row_with_all_cells_empty(self):
+        self.write("ledger/channels.md", channels_file(["会議室", "一般"]).replace("| 一般 | 未確認 |", "|  |  |"))
+        problems = self.problems()
+        self.assertEqual(len(problems), 3, problems)
+        # 一般 の行を消したので、チャンネルの食い違いも 1 件出る。
+        self.assertIn("台帳の欄: ledger/channels.md の 6 行目の「名前」が空欄", problems)
+        self.assertIn("台帳の欄: ledger/channels.md の 6 行目の「役割」が空欄", problems)
+
+    def test_ledger_readme_tables_are_not_checked(self):
+        self.write("ledger/README.md", "# ledger\n\n| 項目 | 意味 |\n| --- | --- |\n| 型番 |  |\n")
+        self.assertEqual(self.problems(), [])
+
+    def test_escaped_pipe_stays_in_one_cell(self):
+        row = "2026-01-04 | `a \\| b` の決定 | 題 4 | 経路 | まだ | まだ"
+        self.write("ledger/decisions.md", decisions_file(*DECISION_ROWS, row))
+        self.assertEqual(self.problems(), [])
+
+    def test_decision_done_value_not_in_rule(self):
+        row = "2026-01-04 | 決定 4 | 題 4 | 経路 | まだ | 確認中"
+        self.write("ledger/decisions.md", decisions_file(*DECISION_ROWS, row))
+        self.assert_one("台帳の欄", "ledger/decisions.md の 8 行目", "「済み」「一部」「まだ」で始まっていない")
+
+    def test_decision_done_without_link_in_repository(self):
+        for place in ("リポジトリの外の設定で済ませた", "[外](https://example.com/)", "まだ"):
+            with self.subTest(place=place):
+                row = f"2026-01-04 | 決定 4 | 題 4 | 経路 | {place} | 済み"
+                self.write("ledger/decisions.md", decisions_file(*DECISION_ROWS, row))
+                self.assert_one("台帳の欄", "ledger/decisions.md の 8 行目", "リポジトリの中へのリンクが無い")
+
+
+def decisions_file(*rows):
+    header = "| 日付 | オーナーの決定 | 何についてか | 届いた経路 | 反映した場所 | 反映が済んだか |\n| --- | --- | --- | --- | --- | --- |\n"
+    return "# オーナーの決定\n\n" + header + "".join(f"| {row} |\n" for row in rows)
+
+
+DECISION_ROWS = (
+    "2026-01-01 | 決定 1 | 題 1 | 経路 | [ルール](../company/rules.md) の「予算」 | 済み",
+    "2026-01-02 | 決定 2 | 題 2 | 経路 | [ルール](../company/rules.md)。細かい決まりは案 | 一部（分担は済み）",
+    "2026-01-03 | 決定 3 | 題 3 | 経路 | まだ（リポジトリの外では済み） | まだ",
+)
+
 
 if __name__ == "__main__":
     unittest.main()

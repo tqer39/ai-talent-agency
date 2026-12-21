@@ -49,30 +49,68 @@ class RulesTest(unittest.TestCase):
         self.assertFalse(checker.kinds(checker.digest("作り物")))
         self.assertTrue(all(len(part) == 8 for part in checker.digest("作り物").split(":")))
 
-    def allowance(self, line="1" * 18):
-        return {"path": "fixture.txt", "line": 1, "sha256": checker.digest(line),
+    def allowance(self, text="1" * 18, kind="snowflake", path="fixture.txt"):
+        return {"path": path, "kind": kind, "sha256": checker.digest(text),
                 "reason": "作り物の ID のテスト"}
 
-    def test_allowance_is_bound_to_exact_line_path_and_number(self):
+    def test_allowance_follows_the_string_when_lines_move(self):
         text = "1" * 18
         allowances = checker.load_allowances(json.dumps([self.allowance()]))
-        self.assertEqual([], checker.check({"fixture.txt": text.encode()}, allowances))
-        for files in ({"fixture.txt": (text + " changed").encode()},
-                      {"fixture.txt": ("\n" + text).encode()},
-                      {"other.txt": text.encode()}, {}):
-            self.assertTrue(checker.check(files, allowances))
+        for content in (text, "\n\n" + text, "前 " + text + "\n" + text + " 後"):
+            with self.subTest(content=content):
+                self.assertEqual([], checker.check({"fixture.txt": content.encode()}, allowances))
 
-    def test_allowance_cannot_hide_another_line(self):
+    def test_allowance_is_bound_to_path_kind_and_string(self):
         text = "1" * 18
         allowances = checker.load_allowances(json.dumps([self.allowance()]))
-        result = checker.check({"fixture.txt": (text + "\n" + text).encode()}, allowances)
-        self.assertEqual(['"fixture.txt":2: snowflake'], result)
+        for files in ({"fixture.txt": ("1" * 17 + "2").encode()},
+                      {"fixture.txt": (text + "1").encode()},
+                      {"other.txt": text.encode()}, {}):
+            with self.subTest(files=files):
+                self.assertTrue(checker.check(files, allowances))
+
+    def test_allowance_cannot_hide_another_string_on_the_same_line(self):
+        text = "1" * 18
+        allowances = checker.load_allowances(json.dumps([self.allowance()]))
+        for line in (text + " " + "2" * 18, text + " https://discord" + ".gg/example",
+                     text + " ai-talent-agency-" + "synthetic-fixture"):
+            with self.subTest(line=line):
+                self.assertEqual(1, len(checker.check({"fixture.txt": line.encode()}, allowances)))
+
+    def test_url_allowance_is_by_host_and_path(self):
+        host = "docs.discord" + ".com"
+        allowances = checker.load_allowances(json.dumps(
+            [self.allowance(host + "/developers/reference", "discord-url")]))
+        for line in (f"[文書](https://{host}/developers/reference#image-data)",
+                     f"https://{host.upper()}/developers/reference?x=1",
+                     f"//{host}/developers/reference"):
+            with self.subTest(line=line):
+                self.assertEqual([], checker.check({"fixture.txt": line.encode()}, allowances))
+        for line in (f"https://{host}/developers/other", f"https://{host}/developers",
+                     "https://discord" + ".gg/developers/reference",
+                     f"https://{host}/developers/reference/" + "1" * 18,
+                     f"https://{host}/developers/Reference",
+                     f"https://{host}/developers/reference.",
+                     f"https://{host}/developers/reference_",
+                     f"https://{host}/developers/reference`",
+                     f"https://{host}/developers/referenceは",
+                     f"https://{host}/developers/reference）で確かめた。"):
+            with self.subTest(line=line):
+                self.assertTrue(checker.check({"fixture.txt": line.encode()}, allowances))
+
+    def test_unused_allowance_fails_without_exposing_values(self):
+        text = "ai-talent-agency-" + "synthetic-fixture"
+        allowances = checker.load_allowances(json.dumps([self.allowance(text, "repository-name")]))
+        result = checker.check({"fixture.txt": b"safe"}, allowances)
+        self.assertEqual(1, len(result))
+        self.assertIn("例外が不要", result[0])
+        self.assertNotIn(text, result[0])
 
     def test_malformed_or_duplicate_allowances_fail(self):
         for data in ({}, [self.allowance(), self.allowance()],
-                     [dict(self.allowance(), line=0)], [dict(self.allowance(), reason="")],
-                     [{"skip": True}],
-                     [dict(self.allowance(), sha256="bad")]):
+                     [dict(self.allowance(), kind="unknown")], [dict(self.allowance(), reason="")],
+                     [dict(self.allowance(), line=1)], [{"skip": True}],
+                     [dict(self.allowance(), sha256="bad")], [dict(self.allowance(), path="")]):
             with self.subTest(data=data):
                 with self.assertRaises(checker.CheckError):
                     checker.load_allowances(json.dumps(data))
@@ -96,8 +134,9 @@ class IndexTest(unittest.TestCase):
         self.git("add", checker.ALLOWANCES)
 
     def git(self, *args):
+        # 空の blob を作る hash-object --stdin が、開いたままの標準入力を待たないように閉じる。
         return subprocess.run(["git", *args], cwd=self.root, env=self.env,
-                              capture_output=True, check=True)
+                              stdin=subprocess.DEVNULL, capture_output=True, check=True)
 
     def write(self, path, text):
         file = self.root / path
@@ -123,7 +162,7 @@ class IndexTest(unittest.TestCase):
         text = "1" * 18
         self.write("fixture.txt", text)
         self.git("add", "fixture.txt")
-        entry = {"path": "fixture.txt", "line": 1,
+        entry = {"path": "fixture.txt", "kind": "snowflake",
                  "sha256": checker.digest(text), "reason": "作り物"}
         self.write(checker.ALLOWANCES, json.dumps([entry]))
         self.assertEqual(1, self.run_check().returncode)

@@ -194,14 +194,10 @@ discord/service status --label <ラベル>
 
 ## 8. 最後に確かめる
 
-リポジトリの確かめ。実際のトークンやサービスに触れない既存のテストを全部実行する。
+リポジトリの確かめ。実際のトークンやサービスに触れない既存のテスト、公開文字列の検査、`ledger/check` を `scripts/check-all` でまとめて実行する。出た Markdown を PR の本文に貼る。
 
 ```sh
-python3 -m unittest discover -s avatar -v
-python3 -m unittest discover -s keychain -v
-python3 -m unittest discover -s discord -v
-python3 -m unittest discover -s ledger -v
-ledger/check
+scripts/check-all
 git diff --check
 git diff --cached --check
 git diff --check origin/main...HEAD

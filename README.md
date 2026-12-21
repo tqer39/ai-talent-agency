@@ -44,23 +44,23 @@ AI だけで組織がどこまで回るかを試し、過程を楽しむのが�
 
 失敗したら、表示されたファイルと行を手元で確認する。検査の出力には値を写さない。本物の ID、非公開の名前や URL は本文から取り除き、変更したファイルを名前で指定してステージし直す。値を PR の本文や検査のログへ写さない。
 
-作り物の ID、公開 API、公式文書、既存のサービス名などの誤検知なら、[`scripts/public-string-allowances.json`](scripts/public-string-allowances.json) に、その行の `path`、1 始まりの `line`、改行を除いた UTF-8 の行全体の SHA-256（`sha256`）、許す `reason` を書く。ハッシュは 8 桁ごとにコロンで区切る。ハッシュ自身に偶然長い数字列が現れる誤検知を避けるため。値そのものは設定に書かない。ハッシュは秘密の暗号化ではないので、新しい本物の値を残すためには使わない。行番号と本文が完全に一致する 1 行だけに効き、別の行やファイルには効かない。行が移った、変わった、消えた場合も検査が止まるので、内容を確認して例外を更新または削除する。設定もステージし、理由を含めてレビューを受ける。ファイル名の誤検知は例外では許さず、名前を直す。
+作り物の ID、公開 API、公式文書、既存のサービス名などの誤検知なら、[`scripts/public-string-allowances.json`](scripts/public-string-allowances.json) に、ファイルの `path`、当たった検査の種類 `kind`（`snowflake`、`discord-url`、`repository-name`）、許す文字列の SHA-256（`sha256`）、許す `reason` を書く。許す文字列は、検査に当たった部分だけ。Discord の URL は、`https://` などと `?`・`#` から後ろを除いた、ホストとパス（`<ホスト>/<パス>` の形。ホストは小文字）にする。パスは検査に当たったとおりに書き、大文字と小文字、末尾の記号、続けて書いた文字も変えない。ハッシュは 8 桁ごとにコロンで区切る。ハッシュ自身に偶然長い数字列が現れる誤検知を避けるため。値そのものは設定に書かない。ハッシュは秘密の暗号化ではないので、新しい本物の値を残すためには使わない。
 
-既存の例外には、当時の記録を保つ決まりに従って保持した会議記録 4 件の各 6 行目も含む。新しく本物の ID を足す許可ではない。
+例外は、そのファイルの中の、その種類の、その文字列だけに効く。行番号は書かないので、行が動いても直さなくてよい。同じ行にある別の文字列や別の種類、別のファイルには効かない。文字列がファイルから消えたら「例外が不要」として検査が止まるので、例外を削除する。設定もステージし、理由を含めてレビューを受ける。ファイル名の誤検知は例外では許さず、名前を直す。
 
-ハッシュだけを計算する例（最後の 2 つの引数を、対象のファイルと行番号に置き換える）:
+既存の例外には、当時の記録を保つ決まりに従って保持した会議記録 4 件の ID も含む。新しく本物の ID を足す許可ではない。
+
+ハッシュだけを計算する例（最後の引数を、許す文字列に置き換える）:
 
 ```bash
-python3 -c 'import sys; from pathlib import Path; from scripts.check_public_strings import digest, lines; print(digest(lines(Path(sys.argv[1]).read_bytes())[int(sys.argv[2]) - 1]))' 対象ファイル 1
+python3 -c 'import sys; from scripts.check_public_strings import digest; print(digest(sys.argv[1]))' 許す文字列
 ```
 
 手元での確かめ方（実際のサービスやトークンには触れないテスト）:
 
 ```bash
-python3 scripts/check_public_strings.py
-for directory in scripts discord avatar keychain ledger; do
-  python3 -m unittest discover -s "$directory" -v || exit 1
-done
-ledger/check
+scripts/check-all
 lefthook run pre-commit
 ```
+
+`scripts/check-all` は、公開文字列の検査、5 つのフォルダ（`scripts`、`discord`、`avatar`、`keychain`、`ledger`）のテスト、`ledger/check` を順に全部動かす。PR の本文の「確かめたこと」にそのまま貼れる Markdown を出す。1 つでも失敗すれば終了コード 1 で終わり、失敗した確かめの出力は標準エラーにだけ出す。GitHub Actions も同じコマンドを動かす。

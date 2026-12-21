@@ -39,9 +39,31 @@ def digest(line):
     return ":".join(value[i:i + 8] for i in range(0, 64, 8))
 
 
+def decode(text):
+    return unquote(text.replace("\\/", "/"))
+
+
 def kinds(text):
-    text = unquote(text.replace("\\/", "/"))
+    text = decode(text)
     return [name for name, pattern in RULES.items() if pattern.search(text)]
+
+
+def allowed_text(kind, value):
+    """例外に書く「許す文字列」。URL は、ホストとパスの単位にそろえる。"""
+    if kind != "discord-url":
+        return value
+    value = re.sub(r"(?i)^(?:https?:)?//", "", value)
+    # 問い合わせ・断片・本文の続き（全角の括弧など）は、ホストとパスに含めない。
+    value = re.match(r"[!-~]*", value).group().split("?")[0].split("#")[0].rstrip(".,;:`*_")
+    host, slash, path = value.partition("/")
+    return host.lower() + slash + path
+
+
+def found(text):
+    """行の中で、検査に当たった (種類, 許す文字列) を全部返す。"""
+    text = decode(text)
+    return [(name, allowed_text(name, match.group()))
+            for name, pattern in RULES.items() for match in pattern.finditer(text)]
 
 
 def safe_path(path):
@@ -58,20 +80,21 @@ def load_allowances(data):
             raise ValueError
         result = {}
         for entry in entries:
-            if set(entry) != {"path", "line", "sha256", "reason"}:
+            if set(entry) != {"path", "kind", "sha256", "reason"}:
                 raise ValueError
-            path, line = entry["path"], entry["line"]
+            path = entry["path"]
+            key = path, entry["kind"], entry["sha256"]
             if (not isinstance(path, str) or not path or "\n" in path
-                    or type(line) is not int or line < 1
+                    or entry["kind"] not in RULES
                     or not isinstance(entry["sha256"], str)
                     or not re.fullmatch(r"(?:[a-f0-9]{8}:){7}[a-f0-9]{8}", entry["sha256"])
                     or not isinstance(entry["reason"], str) or not entry["reason"].strip()
-                    or (path, line) in result):
+                    or key in result):
                 raise ValueError
-            result[path, line] = entry
+            result[key] = entry
         return result
     except (ValueError, TypeError, KeyError):
-        raise CheckError("行の例外指定が不正です。path・line・sha256・reason を確認してください。") from None
+        raise CheckError("例外の指定が不正です。path・kind・sha256・reason を確認してください。") from None
 
 
 def lines(content):
@@ -93,17 +116,16 @@ def check(files, allowances):
         for kind in kinds(path):
             problems.append(f"{safe_path(path)}:0: {kind}（ファイル名）")
         for number, line in enumerate(lines(content), 1):
-            found = kinds(line)
-            key = path, number
-            allowance = allowances.get(key)
-            if allowance and found and digest(line) == allowance["sha256"]:
-                used.add(key)
-                continue
-            for kind in found:
-                problems.append(f"{safe_path(path)}:{number}: {kind}")
-    for path, number in allowances.keys() - used:
-        problems.append(f"{safe_path(path)}:{number}: 例外の行が変わったか、例外が不要になっています")
-    return sorted(problems)
+            # 同じ行の別の種類・別の文字列は、それぞれの例外が無ければ止める。
+            for kind, text in found(line):
+                key = path, kind, digest(text)
+                if key in allowances:
+                    used.add(key)
+                else:
+                    problems.append(f"{safe_path(path)}:{number}: {kind}")
+    for path, kind, _ in allowances.keys() - used:
+        problems.append(f"{safe_path(path)}:0: {kind}（例外の文字列がファイルに無く、例外が不要になっています）")
+    return sorted(set(problems))
 
 
 def index_files():
@@ -131,7 +153,7 @@ def main():
         os.chdir(root)
         files = index_files()
         if ALLOWANCES not in files:
-            raise CheckError("行の例外指定が index にありません。設定もステージしてください。")
+            raise CheckError("例外の指定が index にありません。設定もステージしてください。")
         problems = check(files, load_allowances(files[ALLOWANCES]))
         if problems:
             print("公開文字列の検査: 失敗（値は表示しません）", file=sys.stderr)

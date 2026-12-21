@@ -20,12 +20,6 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
-      - name: 公開文字列の検査
-        run: python3 scripts/check_public_strings.py
-      - name: 回帰テストと既存テスト
-        run: |
-          for directory in scripts discord avatar keychain ledger; do
-            python3 -m unittest discover -s "$directory" -v || exit 1
-          done
-      - name: 台帳の整合性
-        run: ledger/check
+      # 手元と同じ確かめを動かす（公開文字列の検査、5 つのフォルダのテスト、ledger/check）。
+      - name: 確かめ
+        run: scripts/check-all

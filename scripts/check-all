@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""公開文字列の検査、各フォルダのテスト、ledger/check をまとめて動かす。
+
+PR の本文の「確かめたこと」にそのまま貼れる Markdown を標準出力に出す。
+失敗した確かめの出力は標準エラーに出し、Markdown には写さない。
+何も書き換えず、ネットワークやキーチェーンには触れない。
+全部通れば 0、1 つでも失敗すれば 1 で終わる。
+"""
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TEST_DIRECTORIES = ("scripts", "discord", "avatar", "keychain", "ledger")
+CHECKS = (
+    [("python3 scripts/check_public_strings.py", [sys.executable, "scripts/check_public_strings.py"])]
+    + [(f"python3 -m unittest discover -s {directory}",
+        [sys.executable, "-m", "unittest", "discover", "-s", directory])
+       for directory in TEST_DIRECTORIES]
+    + [("ledger/check", [sys.executable, "ledger/check"])]
+)
+
+
+def summary(command, result):
+    """成功したときの 1 行の要約。"""
+    if " unittest " in command:
+        ran = re.search(r"^Ran (\d+) tests?", result.stderr, re.MULTILINE)
+        skipped = re.search(r"skipped=(\d+)", result.stderr)
+        text = f"{ran.group(1)} 件" if ran else ""
+        return text + (f"（うち飛ばした {skipped.group(1)} 件）" if skipped else "")
+    text = result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
+    return text.removeprefix("公開文字列の検査: 成功（").removesuffix("）")
+
+
+def git(*args):
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+
+
+def main():
+    if len(sys.argv) != 1:
+        print("引数は受け付けません。", file=sys.stderr)
+        return 1
+    lines = []
+    failed = 0
+    for command, argv in CHECKS:
+        # 標準入力を閉じる。開いたままだと、標準入力を読むテストが待ち続ける。
+        result = subprocess.run(argv, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if result.returncode == 0:
+            text = summary(command, result)
+            lines.append(f"- `{command}`: 成功" + (f"。{text}" if text else ""))
+        else:
+            failed += 1
+            lines.append(f"- `{command}`: **失敗**（終了コード {result.returncode}）")
+            print(f"===== {command}（終了コード {result.returncode}） =====", file=sys.stderr)
+            print(result.stdout + result.stderr, file=sys.stderr)
+    head = git("rev-parse", "--short", "HEAD")
+    state = "、コミットしていない変更あり" if git("status", "--porcelain") else ""
+    print(f"`scripts/check-all` の結果（`{head}`{state}）:")
+    print()
+    print("\n".join(lines))
+    if failed:
+        print(f"確かめ: {failed} 件失敗しました。上の出力を見てください。", file=sys.stderr)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

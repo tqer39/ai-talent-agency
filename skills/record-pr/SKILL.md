@@ -166,11 +166,9 @@ PR #27 の本文で「呼び方: 変えない（型番に「さん」のまま�
 確かめるコマンド。どれも何も書き換えない。`origin/main...HEAD` を比べるコマンドは、コミットした内容しか見ない。変更を全部コミットしてから動かし、後でコミットを足したら、もう一度動かす。
 
 ```sh
-# 記録どうしの食い違い（型番、版、正史、会議記録の一覧、リンク）
-ledger/check
-
-# 台帳を変えたとき
-python3 -m unittest discover -s ledger -v
+# 記録どうしの食い違い（ledger/check）、公開文字列の検査、5 つのフォルダのテストをまとめて動かす。
+# 出た Markdown を、PR の本文の「確かめたこと」にそのまま貼る。失敗したら終了コード 1
+scripts/check-all
 
 # 空白の誤り
 git diff --check origin/main...HEAD
@@ -224,7 +222,7 @@ git diff origin/main...HEAD | grep -nE '^\+.*([0-9]{17,20}|[A-Za-z0-9._%+-]+@[A-
 
 ## 確かめたこと
 
-- `ledger/check`:
+（`scripts/check-all` の出力をそのまま貼る）
 - `git diff --numstat origin/main...HEAD -- canon/history.md meetings/`:
 
 ## マージの後にすること

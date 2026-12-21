@@ -9,7 +9,7 @@
   {"path": "discord/discord_common.py", "kind": "repository-name", "sha256": "66e562ae:e02c287c:3ce2b7f0:5c4a9c7f:fb6d1bbf:750e1568:215d2899:4eeadf62", "reason": "既存のキーチェーンのサービス名の定義"},
   {"path": "discord/test_discord.py", "kind": "discord-url", "sha256": "98ba46b5:700145e4:fade9d96:bb881904:fc44ecc7:b07002e1:af54de58:4b0b4077", "reason": "公開 API の URL を扱うテスト"},
   {"path": "discord/test_service.py", "kind": "snowflake", "sha256": "b226734f:a96d50c6:8a5d466c:4544c60c:7448d925:adaa372c:3f0f426a:aa969c66", "reason": "診断に入力を漏らさないことを確かめる作り物の ID"},
-  {"path": "docs/superpowers/specs/2026-12-02-discord-conversation-design.md", "kind": "discord-url", "sha256": "ea4b5b0d:3ac5033d:e40dfc05:3c8968ac:9563ec3b:8602e93a:a1b9c3e6:9840f982", "reason": "Discord の公開公式ドキュメントを指す参照"},
+  {"path": "docs/superpowers/specs/2026-12-02-discord-conversation-design.md", "kind": "discord-url", "sha256": "735b6df7:96d65a67:9206d738:18453b00:94d65d72:3220c56f:39acf043:9e442d5e", "reason": "Discord の公開公式ドキュメントを指す参照"},
   {"path": "docs/superpowers/specs/2026-12-02-discord-conversation-design.md", "kind": "repository-name", "sha256": "66e562ae:e02c287c:3ce2b7f0:5c4a9c7f:fb6d1bbf:750e1568:215d2899:4eeadf62", "reason": "既存のキーチェーンのサービス名の説明"},
   {"path": "keychain/README.md", "kind": "repository-name", "sha256": "66e562ae:e02c287c:3ce2b7f0:5c4a9c7f:fb6d1bbf:750e1568:215d2899:4eeadf62", "reason": "既存のキーチェーンのサービス名の説明"},
   {"path": "keychain/README.md", "kind": "repository-name", "sha256": "f98ae970:31aa5858:c9724a43:395bbd2d:24833ebc:ff71548e:6b45bdbe:bf09be96", "reason": "既存のキーチェーンのサービス名の説明"},

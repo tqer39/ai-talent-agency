@@ -82,13 +82,19 @@ class RulesTest(unittest.TestCase):
         allowances = checker.load_allowances(json.dumps(
             [self.allowance(host + "/developers/reference", "discord-url")]))
         for line in (f"[文書](https://{host}/developers/reference#image-data)",
-                     f"`https://{host.upper()}/developers/reference?x=1`",
-                     f"//{host}/developers/reference）で確かめた。"):
+                     f"https://{host.upper()}/developers/reference?x=1",
+                     f"//{host}/developers/reference"):
             with self.subTest(line=line):
                 self.assertEqual([], checker.check({"fixture.txt": line.encode()}, allowances))
         for line in (f"https://{host}/developers/other", f"https://{host}/developers",
                      "https://discord" + ".gg/developers/reference",
-                     f"https://{host}/developers/reference/" + "1" * 18):
+                     f"https://{host}/developers/reference/" + "1" * 18,
+                     f"https://{host}/developers/Reference",
+                     f"https://{host}/developers/reference.",
+                     f"https://{host}/developers/reference_",
+                     f"https://{host}/developers/reference`",
+                     f"https://{host}/developers/referenceは",
+                     f"https://{host}/developers/reference）で確かめた。"):
             with self.subTest(line=line):
                 self.assertTrue(checker.check({"fixture.txt": line.encode()}, allowances))
 

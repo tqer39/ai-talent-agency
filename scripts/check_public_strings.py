@@ -52,9 +52,10 @@ def allowed_text(kind, value):
     """例外に書く「許す文字列」。URL は、ホストとパスの単位にそろえる。"""
     if kind != "discord-url":
         return value
+    # README で認めた正規化だけをする。スキームと「?」「#」から後ろを除き、ホストを小文字にする。
+    # パスは検査に当たった部分をそのまま保つ（末尾の記号や続く文字も削らない）。
     value = re.sub(r"(?i)^(?:https?:)?//", "", value)
-    # 問い合わせ・断片・本文の続き（全角の括弧など）は、ホストとパスに含めない。
-    value = re.match(r"[!-~]*", value).group().split("?")[0].split("#")[0].rstrip(".,;:`*_")
+    value = value.split("?")[0].split("#")[0]
     host, slash, path = value.partition("/")
     return host.lower() + slash + path
 
